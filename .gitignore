@@ -1,0 +1,17 @@
+# environments / builds
+.venv/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# QA artefacts / media (screenshots used in docs live in docs/images)
+qa/
+release/
+Darkframe[0-9]*.png
+
+# PyInstaller artifacts (the project's own spec is tracked for reproducible builds)
+*.spec
+!Darkframe.spec
