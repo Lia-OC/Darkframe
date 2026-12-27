@@ -195,12 +195,25 @@ class _InputShortcutGuard(QObject):
         return False
 
 
+def _app_settings() -> QSettings:
+    """Create the application QSettings.
+
+    PySide6's ``QSettings(org, app)`` constructor uses NativeFormat on Windows
+    regardless of ``QSettings.setDefaultFormat()``.  Honour an explicit
+    IniFormat default so tests and portable/test runs can isolate their
+    settings instead of touching the user's registry.
+    """
+    if QSettings.defaultFormat() == QSettings.IniFormat:
+        return QSettings(QSettings.IniFormat, QSettings.UserScope, "Darkframe", "Darkframe")
+    return QSettings("Darkframe", "Darkframe")
+
+
 class MainWindow(QMainWindow):
     compareRendered = Signal(str, object, str)
 
     def __init__(self, open_last: bool = True, restore_workspace: bool = True):
         super().__init__()
-        self.settings = QSettings("Darkframe", "Darkframe")
+        self.settings = _app_settings()
         self._restore_workspace_enabled = bool(restore_workspace)
         engine_gpu.set_enabled(bool(self.settings.value("use_gpu", True, type=bool)))
         saved_theme = str(self.settings.value("ui_theme", DEFAULT_THEME_ID) or DEFAULT_THEME_ID)

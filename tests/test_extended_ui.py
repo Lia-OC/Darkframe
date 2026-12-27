@@ -478,8 +478,8 @@ def test_draw_glyph_direct_painter_and_mainwindow_corrupt_settings(qapp, tmp_pat
     assert not pm.isNull()
 
     # Corrupt persisted settings must never raise during startup or workspace restore.
-    from darkframe.ui.main_window import MainWindow
-    s = QSettings("Darkframe", "Darkframe")
+    from darkframe.ui.main_window import MainWindow, _app_settings
+    s = _app_settings()
     bad = {
         "ui_theme": "no-such-theme", "thumb_size": "huge", "thumb_cache_max_mb": "nan",
         "preview_max_side": "wide", "slideshow_interval_s": "bad", "burst_interval_s": "inf",
@@ -555,6 +555,7 @@ def test_mainwindow_export_after_modal_dialog_accept(qapp, tmp_path, monkeypatch
 
     win = MainWindow(open_last=False, restore_workspace=False)
     try:
+        assert win.settings.format() == QSettings.IniFormat  # tests must never touch real registry settings
         win.current_path = str(src)
         win.current_adj = A.default_adjustments()
         def auto_accept():
