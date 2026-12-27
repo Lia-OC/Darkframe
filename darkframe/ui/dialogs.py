@@ -9,10 +9,10 @@ import os
 import re
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
-                               QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+                               QHBoxLayout, QHeaderView, QInputDialog, QKeySequenceEdit, QLabel, QLineEdit,
                                QListWidget, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QSlider,
                                QSpinBox, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout,
                                QWidget)
@@ -365,6 +365,8 @@ class ExportDialog(_DarkframeDialog):
         st = data.get("settings")
         if not isinstance(st, dict):
             st = {}
+        if "dest_dir" in st and isinstance(st["dest_dir"], str) and st["dest_dir"].strip():
+            self.dest_edit.setText(st["dest_dir"].strip())
         if "format" in st:
             self.format_combo.setCurrentIndex(max(0, self.format_combo.findData(st["format"])))
         if "quality" in st:
@@ -1311,6 +1313,13 @@ class PreferencesDialog(_DarkframeDialog):
                                               int(thumbs.get_max_cache_mb()), 64, 4096))
         form2.addRow("Thumbnail cache limit:", self.cache_mb_spin)
 
+        self.filmstrip_wheel_combo = QComboBox()
+        self.filmstrip_wheel_combo.addItem("Advance image (wheel = previous/next; Alt scrolls strip)", "advance")
+        self.filmstrip_wheel_combo.addItem("Scroll strip (wheel = scroll; Alt advances image)", "scroll")
+        fw_idx = self.filmstrip_wheel_combo.findData(str(settings.get("filmstrip_wheel_mode", "advance") or "advance"))
+        self.filmstrip_wheel_combo.setCurrentIndex(max(0, fw_idx))
+        form2.addRow("Filmstrip mouse wheel:", self.filmstrip_wheel_combo)
+
         cache_row = QWidget()
         crl = QHBoxLayout(cache_row)
         crl.setContentsMargins(0, 0, 0, 0)
@@ -1413,69 +1422,196 @@ class PreferencesDialog(_DarkframeDialog):
             "thumb_size": int(self.thumbsize_spin.value()),
             "burst_interval_s": float(self.burst_spin.value()),
             "thumb_cache_max_mb": int(self.cache_mb_spin.value()),
+            "filmstrip_wheel_mode": str(self.filmstrip_wheel_combo.currentData() or "advance"),
             "use_gpu": bool(self.gpu_on_radio.isChecked()),
         }
 
 
 class ShortcutsDialog(_DarkframeDialog):
-    """Clean dark-themed two-column keyboard shortcuts reference."""
+    """Editable keyboard shortcut / controls reference (remaps QActions)."""
 
-    def __init__(self, parent=None):
+    _auto_delete_on_close = False
+
+    _FIXED_NOTE = (
+        "Fixed gestures: Space + drag pans while a tool is active · [ / ] adjust brush size · "
+        "Esc cancels a tool or stops the slideshow · + / - zoom the viewer · double-click the viewer fits to screen."
+    )
+
+    def __init__(self, parent=None, bindings=None):
         super().__init__(parent)
         self.setWindowTitle("Keyboard Shortcuts")
-        self.setMinimumSize(460, 480)
+        self.setMinimumSize(720, 560)
+        self._bindings = list(bindings or [])
+        self._rows = []
+        self._result_overrides: dict = {}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(8)
 
-        rows = [
-            ("0 – 5", "Set star rating (0 clears rating)"),
-            ("Shift+1 – Shift+9 / Shift+0", "Set color label 1–9 / clear label"),
-            ("Ctrl+O", "Open folder"),
-            ("Ctrl+S / Ctrl+E / Ctrl+P", "Save XMP / Export / Print"),
-            ("Ctrl+X / Ctrl+C / Ctrl+V", "Cut / Copy / Paste files"),
-            ("F2 / Del", "Rename file / Move to Recycle Bin"),
-            ("Ctrl+G / Ctrl+L / Alt+9", "Thumbnail Grid / List / Image Viewer"),
-            ("F", "Toggle Filmstrip"),
-            ("Ctrl+Z / Ctrl+Y", "Undo / Redo adjustment"),
-            ("Ctrl+Shift+C / Ctrl+Shift+V", "Copy / Paste adjustments"),
-            ("Ctrl+U", "Revert to Original State"),
-            ("Ctrl+R / Ctrl+Shift+R", "Rotate 90° CW / 90° CCW"),
-            ("C / R / J / P / T", "Crop / Straighten / Retouch / Control Pt / Gray Pt"),
-            ("[ / ]", "Decrease / Increase active Retouch, Red-Eye, or Control Point size"),
-            ("Space + Drag / Middle-Drag", "Temporary hand-pan while any edit tool is active"),
-            ("G / K / H / S / Shift+G", "Grid / Focus Point / Highlights / Shadows / Gamut Warning"),
-            ("Ctrl+B / Shift+B / \\", "Before/After split / side-by-side / Show Original"),
-            ("Ctrl+0 / Ctrl+1 / Ctrl+2", "Fit / 100% / Fit Short Edge (or double-click viewer)"),
-            ("Ctrl+Alt+1 – Ctrl+Alt+6", "Workspace layouts: Develop / Browse / Cull / Edit Focus / Compare / Minimal"),
-            ("Ctrl+Alt+T", "Switch to the next theme"),
-            ("← / →", "Previous / Next image"),
-            ("F11 / Esc", "Full screen / Cancel tool or stop slideshow"),
-        ]
-        tbl = QTableWidget(len(rows), 2)
-        tbl.setHorizontalHeaderLabels(["Shortcut", "Action"])
-        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        tbl.verticalHeader().setVisible(False)
-        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        tbl.setSelectionMode(QAbstractItemView.NoSelection)
-        tbl.setAlternatingRowColors(True)
+        intro = QLabel(
+            "Click a shortcut cell and press the new key combination. Use Clear Selected to remove a "
+            "shortcut. Changes take effect when you click OK."
+        )
+        intro.setObjectName("dimLabel")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        filter_row.addWidget(QLabel("Filter:"))
+        self._filter = QLineEdit()
+        self._filter.setPlaceholderText("Search actions…")
+        self._filter.textChanged.connect(self._apply_filter)
+        filter_row.addWidget(self._filter, 1)
+        lay.addLayout(filter_row)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Action", "Shortcut", "Default"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+
         from .theme import current_theme
         ac_col = QColor(current_theme()["accent"])
-        for i, (k, desc) in enumerate(rows):
-            ik = QTableWidgetItem(k)
-            ik.setForeground(ac_col)
-            f = QFont(self.font())
-            f.setBold(True)
-            ik.setFont(f)
-            tbl.setItem(i, 0, ik)
-            tbl.setItem(i, 1, QTableWidgetItem(desc))
-        lay.addWidget(tbl, 1)
+        for b in sorted(self._bindings, key=lambda x: str(x.get("label", "")).lower()):
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            a_item = QTableWidgetItem(str(b.get("label", "")))
+            a_item.setForeground(ac_col)
+            a_item.setFlags(a_item.flags() & ~Qt.ItemIsEditable)
+            self.table.setItem(row, 0, a_item)
+            edit = QKeySequenceEdit()
+            try:
+                edit.setMaximumSequenceLength(1)
+            except Exception:
+                pass
+            cur = b.get("current") or []
+            edit.setKeySequence(QKeySequence(cur[0]) if cur else QKeySequence())
+            self.table.setCellWidget(row, 1, edit)
+            dflt = " / ".join(str(x) for x in (b.get("defaults") or [])) or "—"
+            d_item = QTableWidgetItem(dflt)
+            d_item.setFlags(d_item.flags() & ~Qt.ItemIsEditable)
+            self.table.setItem(row, 2, d_item)
+            self._rows.append((b, edit, a_item))
+        lay.addWidget(self.table, 1)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Close)
-        buttons.rejected.connect(self.reject)
-        buttons.accepted.connect(self.accept)
-        lay.addWidget(buttons)
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        b_clear = QPushButton("Clear Selected")
+        b_clear.setAutoDefault(False)
+        b_clear.clicked.connect(self._clear_selected)
+        b_reset = QPushButton("Reset Selected")
+        b_reset.setAutoDefault(False)
+        b_reset.clicked.connect(self._reset_selected)
+        b_all = QPushButton("Reset All to Defaults")
+        b_all.setAutoDefault(False)
+        b_all.clicked.connect(self._reset_all)
+        for b in (b_clear, b_reset, b_all):
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        box.accepted.connect(self._accept)
+        box.rejected.connect(self.reject)
+        btn_row.addWidget(box)
+        lay.addLayout(btn_row)
+
+        note = QLabel(self._FIXED_NOTE)
+        note.setObjectName("dimLabel")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+
+    @staticmethod
+    def _row_seq(edit: QKeySequenceEdit) -> str:
+        return edit.keySequence().toString(QKeySequence.PortableText).strip()
+
+    @staticmethod
+    def _base_seq(b: dict) -> str:
+        cur = b.get("current") or []
+        return str(cur[0]) if cur else ""
+
+    def _selected_rows(self) -> list[int]:
+        return sorted({i.row() for i in self.table.selectedIndexes()})
+
+    def _clear_selected(self):
+        for r in self._selected_rows():
+            if 0 <= r < len(self._rows):
+                self._rows[r][1].clear()
+
+    def _reset_selected(self):
+        for r in self._selected_rows():
+            if 0 <= r < len(self._rows):
+                b, edit, _ = self._rows[r]
+                d = b.get("defaults") or []
+                edit.setKeySequence(QKeySequence(str(d[0])) if d else QKeySequence())
+
+    def _reset_all(self):
+        for b, edit, _ in self._rows:
+            d = b.get("defaults") or []
+            edit.setKeySequence(QKeySequence(str(d[0])) if d else QKeySequence())
+
+    def _apply_filter(self, text: str):
+        t = text.strip().lower()
+        for r, (b, _e, _it) in enumerate(self._rows):
+            self.table.setRowHidden(r, bool(t and t not in str(b.get("label", "")).lower()))
+
+    def overrides(self) -> dict:
+        out: dict = {}
+        for b, edit, _ in self._rows:
+            key = str(b.get("key", ""))
+            cur = self._row_seq(edit)
+            base = self._base_seq(b)
+            dflt = [str(x) for x in (b.get("defaults") or [])]
+            had = bool(b.get("overridden"))
+            if cur == base:
+                if had:
+                    out[key] = [cur] if cur else []
+                continue
+            if not cur:
+                out[key] = []
+            elif len(dflt) == 1 and cur == dflt[0]:
+                continue
+            elif had and cur == (dflt[0] if dflt else ""):
+                continue
+            else:
+                out[key] = [cur]
+        return out
+
+    def _accept(self):
+        edits = self.overrides()
+        seen: dict[str, tuple[str, str]] = {}
+        conflicts: list[str] = []
+        for b, _edit, _ in self._rows:
+            key = str(b.get("key", ""))
+            label = str(b.get("label", ""))
+            seqs = edits.get(key, list(b.get("defaults") or []))
+            for seq in seqs:
+                s = str(seq).strip()
+                if not s:
+                    continue
+                norm = QKeySequence(s).toString(QKeySequence.PortableText)
+                if not norm:
+                    continue
+                prev = seen.get(norm)
+                if prev is not None and prev[0] != key:
+                    conflicts.append(f"{norm}: {prev[1]} ↔ {label}")
+                else:
+                    seen[norm] = (key, label)
+        if conflicts:
+            QMessageBox.warning(
+                self, "Shortcut Conflict",
+                "These key combinations are assigned to more than one action:\n\n" + "\n".join(conflicts[:12])
+            )
+            return
+        self._result_overrides = edits
+        self.accept()
+
+    def result_overrides(self) -> dict:
+        return dict(self._result_overrides)
 
 
 class AboutDialog(QMessageBox):

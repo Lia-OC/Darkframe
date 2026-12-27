@@ -160,6 +160,42 @@ def fmt_meta(meta: dict) -> str:
     return "<table cellspacing='0' cellpadding='1' width='100%'>" + "".join(rows) + "</table>"
 
 
+class _FilmstripListWidget(QListWidget):
+    """Filmstrip with configurable mouse-wheel behaviour.
+
+    ``wheel_mode`` is ``"advance"`` (wheel selects previous/next image, Alt
+    scrolls the strip) or ``"scroll"`` (wheel scrolls the strip, Alt advances).
+    """
+
+    wheelAdvanceRequested = Signal(int)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.wheel_mode = "advance"
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if not delta:
+            super().wheelEvent(event)
+            return
+        step = -1 if delta > 0 else 1   # wheel down -> +1 (next item), up -> -1
+        alt = bool(event.modifiers() & Qt.AltModifier)
+        mode = self.wheel_mode if self.wheel_mode in ("advance", "scroll") else "advance"
+        advance = (mode == "advance") != alt
+        if advance:
+            self.wheelAdvanceRequested.emit(step)
+            event.accept()
+            return
+        bar = (self.verticalScrollBar() if self.flow() == QListWidget.TopToBottom
+               else self.horizontalScrollBar())
+        if bar is not None and bar.maximum() > bar.minimum():
+            pages = max(1, abs(delta) // 120)
+            bar.setValue(int(bar.value() + step * max(1, bar.singleStep()) * pages * 3))
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
 class _InputShortcutGuard(QObject):
     """Prevent single-key/arrow/editing window shortcuts from stealing keystrokes in text inputs."""
 
@@ -214,6 +250,8 @@ class MainWindow(QMainWindow):
     def __init__(self, open_last: bool = True, restore_workspace: bool = True):
         super().__init__()
         self.settings = _app_settings()
+        self._shortcut_overrides: dict[str, list[str]] = self._load_shortcut_overrides()
+        self._shortcut_specs: dict[str, dict] = {}
         self._restore_workspace_enabled = bool(restore_workspace)
         engine_gpu.set_enabled(bool(self.settings.value("use_gpu", True, type=bool)))
         saved_theme = str(self.settings.value("ui_theme", DEFAULT_THEME_ID) or DEFAULT_THEME_ID)
@@ -329,6 +367,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_menus()
         self._build_toolbar()
+        self._shortcut_specs = self._build_shortcut_registry()
+        self._apply_shortcut_overrides()
         self._connect_ui()
 
         self.service.developed.connect(self._on_preview_developed)
@@ -339,6 +379,7 @@ class MainWindow(QMainWindow):
         if app_inst is not None:
             app_inst.installEventFilter(self._shortcut_guard)
 
+        self._set_filmstrip_wheel_mode(self.settings.value("filmstrip_wheel_mode", "advance"), persist=False)
         self.thumb_size = _cfg_int(self.settings.value("thumb_size", 160), 160, 96, 320)
         self._apply_thumb_size(self.thumb_size)
         self.model.set_sort(self._sort_key, self._sort_desc)
@@ -573,7 +614,8 @@ class MainWindow(QMainWindow):
         self.act_thumbs_smaller = self._act("Thumbnail Size: Smaller", lambda: self._change_thumb_size(-32))
 
         self.act_about = self._act(f"&About {APP_NAME}", lambda: AboutDialog(self).exec())
-        self.act_shortcuts = self._act("&Keyboard Shortcuts", self._show_shortcuts)
+        self.act_shortcuts = self._act("&Controls / Shortcuts…", self._show_shortcuts,
+                                        tip="Remap keyboard shortcuts and review controls")
         self.act_view_log = self._act("View &Diagnostic Log…", self._show_diagnostic_log,
                                       tip="Inspect local offline diagnostic log")
         self.act_gamut_warning = self._act("Out-of-&Gamut Warning", self._toggle_gamut_warning,
@@ -611,7 +653,7 @@ class MainWindow(QMainWindow):
             self.thumb_view.addAction(act)
 
         self.viewer = ImageViewer(self)
-        self.filmstrip = QListWidget()
+        self.filmstrip = _FilmstripListWidget()
         self.filmstrip.setObjectName("filmstrip")
         self.filmstrip.setViewMode(QListWidget.IconMode)
         self.filmstrip.setFlow(QListWidget.LeftToRight)
@@ -1499,6 +1541,7 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_gpu_off)
         m.addSeparator()
         m.addAction(self.act_prefs)
+        m.addAction(self.act_shortcuts)
 
         m = mb.addMenu("&Window")
         self.act_show_browser = self._act("Show &Browser Palette", lambda c: self._toggle_dock(self.left_dock, c),
@@ -1566,9 +1609,13 @@ class MainWindow(QMainWindow):
             self.themes_menu.addAction(act)
             self._theme_actions[tid] = act
         self.themes_menu.addSeparator()
-        self.themes_menu.addAction(self._act("Ne&xt Theme", self._cycle_theme, "Ctrl+Alt+T",
-                                             icon_name="theme_palette",
-                                             tip="Switch to the next theme (Ctrl+Alt+T)"))
+        self.act_next_theme = self._act("Ne&xt Theme", self._cycle_theme, "Ctrl+Alt+T",
+                                        icon_name="theme_palette",
+                                        tip="Switch to the next theme (Ctrl+Alt+T)")
+        ov_theme = self._shortcut_overrides.get("act_next_theme")
+        if ov_theme is not None:
+            self.act_next_theme.setShortcuts([QKeySequence(s) for s in ov_theme if str(s).strip()])
+        self.themes_menu.addAction(self.act_next_theme)
         self.themes_menu.addAction(self._act("&Customize / Create Theme…", self._open_custom_theme_dialog,
                                              icon_name="theme_palette",
                                              tip="Create or edit custom color themes with live preview"))
@@ -1765,6 +1812,9 @@ class MainWindow(QMainWindow):
             act = self._act(spec["name"], lambda _=False, l=lid: self._apply_builtin_layout(l),
                             spec.get("shortcut"), checkable=True, checked=(active == key))
             act.setToolTip(spec.get("description", spec["name"]))
+            ov_layout = self._shortcut_overrides.get(f"layout:{key}")
+            if ov_layout is not None:
+                act.setShortcuts([QKeySequence(s) for s in ov_layout if str(s).strip()])
             self.layouts_menu.addAction(act)
             self._layout_actions[key] = act
         if self._custom_layouts:
@@ -2156,6 +2206,7 @@ class MainWindow(QMainWindow):
         v.brushScaleRequested.connect(self._on_brush_scale_requested)
         self.navigator.panRequested.connect(self.viewer.center_on)
         self.filmstrip.currentRowChanged.connect(self._on_filmstrip_selected)
+        self.filmstrip.wheelAdvanceRequested.connect(self._on_filmstrip_wheel_advance)
         self.filmstrip.horizontalScrollBar().valueChanged.connect(self._prefetch_visible_filmstrip)
         self.filmstrip.verticalScrollBar().valueChanged.connect(self._prefetch_visible_filmstrip)
         self.compare.activated.connect(self._on_compare_activated)
@@ -2766,6 +2817,22 @@ class MainWindow(QMainWindow):
             if p != self.current_path:
                 self._select_path(p)
 
+    def _on_filmstrip_wheel_advance(self, direction: int):
+        if direction:
+            self._step_selection(1 if direction > 0 else -1)
+
+    def _set_filmstrip_wheel_mode(self, mode, persist: bool = True):
+        mode = str(mode or "advance")
+        if mode not in ("advance", "scroll"):
+            mode = "advance"
+        self.filmstrip.wheel_mode = mode
+        self.filmstrip.setToolTip(
+            "Mouse wheel over filmstrip: advance image (Alt: scroll strip)" if mode == "advance"
+            else "Mouse wheel over filmstrip: scroll strip (Alt: advance image)"
+        )
+        if persist:
+            self.settings.setValue("filmstrip_wheel_mode", mode)
+
     # ------------------------------------------------------------------
     # Filmstrip (live thumbnail updates + proactive prefetch + rotation)
     # ------------------------------------------------------------------
@@ -2933,19 +3000,42 @@ class MainWindow(QMainWindow):
             self.status_saved.setText(f"Preview {w}×{h} • {meta.get('develop_ms', 0)} ms")
         self.status_saved.setVisible(True)
         backend = str(meta.get("backend", "CPU"))
-        self.status_gpu.setText("GPU" if backend == "GPU" else "CPU")
+        original_preview = bool(meta.get("original_preview"))
         dev = meta.get("gpu_device") or ""
         gpu_b = meta.get("gpu_backend") or ""
         eng_ms = meta.get("engine_ms")
-        tip = f"{backend} engine"
-        if backend == "GPU" and gpu_b:
-            tip += f" · {gpu_b}"
-        if dev:
-            tip += f" · {dev}"
-        if eng_ms is not None:
-            tip += f" · {eng_ms} ms develop"
-        if backend != "GPU" and engine_gpu.is_enabled() and engine_gpu.available():
-            tip += " (GPU auto-fallback for this frame)"
+        gpu_st = engine_gpu.status() if engine_gpu.is_enabled() else None
+        gpu_ready = bool(gpu_st is not None and gpu_st.available and gpu_st.enabled)
+        if backend == "GPU":
+            self.status_gpu.setText("GPU")
+            tip = "GPU engine"
+            if gpu_b:
+                tip += f" · {gpu_b}"
+            if dev:
+                tip += f" · {dev}"
+            if eng_ms is not None:
+                tip += f" · {eng_ms} ms develop"
+        elif original_preview and gpu_ready:
+            # The default original file preview is decoded without the develop
+            # pipeline, so meta reports CPU; show the configured GPU backend.
+            self.status_gpu.setText("GPU")
+            tip = "GPU ready"
+            if gpu_st.backend or engine_gpu.backend_label():
+                tip += f" · {gpu_st.backend or engine_gpu.backend_label()}"
+            if gpu_st.device:
+                tip += f" · {gpu_st.device}"
+            tip += " · original file preview (no develop needed)"
+        else:
+            self.status_gpu.setText("CPU")
+            tip = f"{backend} engine"
+            if eng_ms is not None:
+                tip += f" · {eng_ms} ms develop"
+            if original_preview:
+                tip += " · original file preview"
+            elif gpu_ready:
+                tip += " (GPU auto-fallback for this frame)"
+            elif gpu_st is not None and not gpu_st.available and gpu_st.reason:
+                tip += f" · GPU unavailable: {gpu_st.reason}"
         self.status_gpu.setToolTip(tip)
         self.status_gpu.setVisible(True)
         if self._dirty:
@@ -5492,6 +5582,7 @@ class MainWindow(QMainWindow):
             "burst_interval_s": _cfg_float(self.settings.value("burst_interval_s", 5.0), 5.0, 1.0, 30.0),
             "thumb_cache_max_mb": _cfg_int(self.settings.value("thumb_cache_max_mb", thumbs.get_max_cache_mb()),
                                            int(thumbs.get_max_cache_mb()), 64, 4096),
+            "filmstrip_wheel_mode": str(self.settings.value("filmstrip_wheel_mode", "advance") or "advance"),
             "use_gpu": bool(self.settings.value("use_gpu", True, type=bool)),
         })
         res = dlg.exec()
@@ -5511,13 +5602,135 @@ class MainWindow(QMainWindow):
             else:
                 self._sync_gpu_actions()
             self._apply_thumb_size(v["thumb_size"])
+            self._set_filmstrip_wheel_mode(v.get("filmstrip_wheel_mode", "advance"))
             if self.model.group_bursts:
                 self.model.set_group_bursts(True, interval_s=v.get("burst_interval_s", 5.0))
             if self.current_path and not gpu_changed:
                 self._request_preview(want_before=self._want_before())
 
+    # ------------------------------------------------------------------
+    # Configurable keyboard shortcuts
+    # ------------------------------------------------------------------
+    def _load_shortcut_overrides(self) -> dict[str, list[str]]:
+        raw = self.settings.value("shortcut_overrides", "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(str(raw))
+        except Exception:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, list[str]] = {}
+        for k, v in data.items():
+            if not isinstance(k, str) or not k:
+                continue
+            if isinstance(v, str):
+                seqs = [v.strip()] if v.strip() else []
+            elif isinstance(v, (list, tuple)):
+                seqs = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
+            else:
+                continue
+            out[k] = seqs
+        return out
+
+    def _build_shortcut_registry(self) -> dict[str, dict]:
+        """Collect QActions and defaults available for remapping."""
+        specs: dict[str, dict] = {}
+
+        def add(key: str, label: str, defaults: list[str]):
+            if label and key not in specs:
+                specs[key] = {"label": label, "defaults": [s for s in defaults if s]}
+
+        def clean(text: str) -> str:
+            return str(text or "").replace("&&", "&").replace("&", "").strip()
+
+        for attr, val in sorted(vars(self).items(), key=lambda kv: kv[0]):
+            if not isinstance(val, QAction):
+                continue
+            label = clean(val.text()) or attr
+            if attr == "act_next_theme":
+                defaults = ["Ctrl+Alt+T"]
+            else:
+                defaults = [s.toString(QKeySequence.PortableText) for s in val.shortcuts() if not s.isEmpty()]
+            add(attr, label, defaults)
+        for i, act in enumerate(getattr(self, "rating_actions", [])):
+            defaults = [s.toString(QKeySequence.PortableText) for s in act.shortcuts() if not s.isEmpty()]
+            add(f"rating_{i}", f"Set Rating: {i}" + (" (clear)" if i == 0 else ""), defaults)
+        for i, act in enumerate(getattr(self, "label_actions", [])):
+            defaults = [s.toString(QKeySequence.PortableText) for s in act.shortcuts() if not s.isEmpty()]
+            add(f"label_{i}", f"Set Colour Label: {clean(act.text())}", defaults)
+        for lid, spec in BUILTIN_LAYOUTS.items():
+            sc = spec.get("shortcut")
+            if sc:
+                add(f"layout:builtin:{lid}", f"Workspace Layout: {spec['name']}",
+                    [QKeySequence(sc).toString(QKeySequence.PortableText)])
+        return specs
+
+    def _shortcut_action_for_key(self, key: str):
+        if key.startswith("layout:"):
+            return getattr(self, "_layout_actions", {}).get(key[len("layout:"):])
+        if key.startswith("rating_"):
+            try:
+                return getattr(self, "rating_actions", [])[int(key[len("rating_"):])]
+            except Exception:
+                return None
+        if key.startswith("label_"):
+            try:
+                return getattr(self, "label_actions", [])[int(key[len("label_"):])]
+            except Exception:
+                return None
+        return getattr(self, key, None)
+
+    def _apply_shortcut_overrides(self) -> None:
+        for key, spec in getattr(self, "_shortcut_specs", {}).items():
+            act = self._shortcut_action_for_key(key)
+            if act is None:
+                continue
+            seqs = self._shortcut_overrides.get(key, spec["defaults"])
+            act.setShortcuts([QKeySequence(s) for s in seqs if str(s).strip()])
+
+    def _shortcut_dialog_bindings(self) -> list[dict]:
+        out = []
+        for key, spec in self._shortcut_specs.items():
+            cur = self._shortcut_overrides.get(key, spec["defaults"])
+            out.append({
+                "key": key,
+                "label": spec["label"],
+                "defaults": list(spec["defaults"]),
+                "current": list(cur),
+                "overridden": key in self._shortcut_overrides,
+            })
+        return out
+
+    def _set_shortcut_overrides(self, overrides: dict) -> None:
+        clean_map: dict[str, list[str]] = {}
+        for k, v in (overrides or {}).items():
+            if k not in self._shortcut_specs:
+                continue
+            if isinstance(v, str):
+                seqs = [v.strip()] if v.strip() else []
+            elif isinstance(v, (list, tuple)):
+                seqs = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
+            else:
+                continue
+            clean_map[str(k)] = seqs
+        self._shortcut_overrides = clean_map
+        self.settings.setValue("shortcut_overrides",
+                               json.dumps(clean_map, separators=(",", ":"), sort_keys=True) if clean_map else "")
+        self._apply_shortcut_overrides()
+        self.status_msg.setText(
+            f"Keyboard shortcuts updated ({len(clean_map)} custom)" if clean_map
+            else "Keyboard shortcuts reset to defaults"
+        )
+
     def _show_shortcuts(self):
-        ShortcutsDialog(self).exec()
+        dlg = ShortcutsDialog(self, self._shortcut_dialog_bindings())
+        try:
+            if dlg.exec() == ShortcutsDialog.Accepted:
+                self._set_shortcut_overrides(dlg.result_overrides())
+        finally:
+            dlg.deleteLater()
 
     def _show_diagnostic_log(self):
         LogViewerDialog(self).exec()

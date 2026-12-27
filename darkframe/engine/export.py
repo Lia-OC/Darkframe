@@ -713,7 +713,7 @@ def save_export_preset(name: str, settings: dict) -> Path:
             raise
         except Exception:
             pass
-    clean = {k: v for k, v in settings.items() if k != "dest_dir"}
+    clean = dict(settings)
     tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     data = json.dumps({"name": name, "settings": clean}, indent=1)
     try:

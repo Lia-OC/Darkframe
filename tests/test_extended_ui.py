@@ -13,8 +13,8 @@ if os.path.isdir(r"C:\Windows\Fonts"):
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QEvent, QMimeData, QPointF, QSettings, Qt, QTimer, QUrl  # noqa: E402
-from PySide6.QtGui import QEnterEvent, QMouseEvent  # noqa: E402
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QSettings, Qt, QTimer, QUrl  # noqa: E402
+from PySide6.QtGui import QEnterEvent, QKeySequence, QMouseEvent, QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
@@ -578,4 +578,176 @@ def test_mainwindow_export_after_modal_dialog_accept(qapp, tmp_path, monkeypatch
         assert "Exported 1 of 1 image" in win.status_msg.text()
     finally:
         win.close()
+        QApplication.processEvents()
+
+def test_export_preset_restores_saved_destination(qapp, tmp_path, monkeypatch):
+    """Regression: presets must remember the destination folder they were saved with."""
+    from PySide6.QtWidgets import QInputDialog
+    from darkframe.ui import dialogs as D
+    from darkframe.engine import export as EXP
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    src_dir = tmp_path / "src"; src_dir.mkdir()
+    src = src_dir / "IMG_0001.NEF"; src.write_bytes(b"x")
+    dir_a = tmp_path / "preset_dest"; dir_a.mkdir()
+    dir_b = tmp_path / "other_dest"; dir_b.mkdir()
+
+    dlg = D.ExportDialog(None, [str(src)], {"dest_dir": str(dir_a), "format": "jpeg",
+                                            "quality": 77, "suffix": "_look"})
+    monkeypatch.setattr(QInputDialog, "getText", staticmethod(lambda *a, **k: ("DirPreset", True)))
+    dlg._save_preset()
+    assert dlg.dest_edit.text() == str(dir_a)
+    saved = EXP.list_export_presets()
+    assert saved and saved[0]["name"] == "DirPreset"
+    assert saved[0]["settings"]["dest_dir"] == str(dir_a)
+    dlg.deleteLater()
+
+    # Reopen with a different default destination, then load the preset.
+    dlg2 = D.ExportDialog(None, [str(src)], {"dest_dir": str(dir_b)})
+    idx = dlg2.preset_combo.findText("DirPreset")
+    assert idx > 0
+    dlg2.preset_combo.setCurrentIndex(idx)
+    assert dlg2.dest_edit.text() == str(dir_a)
+    vals = dlg2.values()
+    assert vals["dest_dir"] == str(dir_a)
+    assert vals["quality"] == 77 and vals["suffix"] == "_look"
+    assert dlg2.dest_for(str(src), vals).startswith(str(dir_a))
+    dlg2.deleteLater()
+
+
+def test_gpu_status_pill_for_original_preview(qapp, tmp_path, monkeypatch):
+    """Original file previews don't develop, but the pill should show GPU when ready."""
+    from darkframe.ui.main_window import MainWindow
+    from darkframe.engine import gpu as G
+    from darkframe.engine.gpu import GpuStatus
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    win = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        monkeypatch.setattr(G, "is_enabled", lambda: True)
+        monkeypatch.setattr(G, "status", lambda: GpuStatus(True, True, "Test RTX", 1 << 30, 2 << 30, "",
+                                                           backend="CuPy CUDA"))
+        monkeypatch.setattr(G, "backend_label", lambda: "CuPy CUDA")
+        path = str(tmp_path / "x.NEF")
+        win.current_path = path
+        win.current_adj = A.default_adjustments()
+        monkeypatch.setattr(win.service, "current_generation", lambda: 7)
+        rgb = np.full((24, 32, 3), 0.5, dtype=np.float32)
+        meta = {"original_preview": True, "backend": "CPU", "full_size": (32, 24), "develop_ms": 12}
+        win._on_preview_developed(path, 7, rgb, None, meta)
+        assert win.status_gpu.text() == "GPU"
+        assert "original file preview" in win.status_gpu.toolTip()
+        assert "Test RTX" in win.status_gpu.toolTip()
+        # Disabled GPU must still show CPU.
+        monkeypatch.setattr(G, "status", lambda: GpuStatus(True, False, "Test RTX", 1 << 30, 2 << 30,
+                                                           "disabled in preferences", backend="CuPy CUDA"))
+        win._on_preview_developed(path, 7, rgb, None, meta)
+        assert win.status_gpu.text() == "CPU"
+    finally:
+        win.close()
+        QApplication.processEvents()
+
+
+def test_shortcuts_remapping_persists_and_detects_conflicts(qapp, tmp_path, monkeypatch):
+    from darkframe.ui.main_window import MainWindow
+    from darkframe.ui import dialogs as D
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    win = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        specs = win._shortcut_specs
+        assert {"act_export", "layout:builtin:develop", "rating_1", "act_next_theme"} <= set(specs)
+        assert win.act_export.shortcut().toString() == "Ctrl+E"
+        assert [s.toString() for s in win.act_redo.shortcuts()] == ["Ctrl+Shift+Z", "Ctrl+Y"]
+        dlg = D.ShortcutsDialog(win, win._shortcut_dialog_bindings())
+        for b, edit, _it in dlg._rows:
+            if b["key"] == "act_export":
+                edit.setKeySequence(QKeySequence("Ctrl+Alt+E"))
+            elif b["key"] == "act_redo":
+                edit.clear()
+            elif b["key"] == "layout:builtin:develop":
+                edit.setKeySequence(QKeySequence("Ctrl+Alt+9"))
+        ov = dlg.overrides()
+        assert ov["act_export"] == ["Ctrl+Alt+E"]
+        assert ov["act_redo"] == []
+        assert ov["layout:builtin:develop"] == ["Ctrl+Alt+9"]
+        win._set_shortcut_overrides(ov)
+        assert win.act_export.shortcut().toString() == "Ctrl+Alt+E"
+        assert win.act_redo.shortcuts() == []
+        assert win._layout_actions["builtin:develop"].shortcut().toString() == "Ctrl+Alt+9"
+        # Conflict: assigning an in-use combo to another action must warn and not accept.
+        dlg2 = D.ShortcutsDialog(win, win._shortcut_dialog_bindings())
+        for b, edit, _it in dlg2._rows:
+            if b["key"] == "act_print":
+                edit.setKeySequence(QKeySequence("Ctrl+Alt+E"))
+        warned = []
+        monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: warned.append(a)))
+        dlg2._accept()
+        assert warned and dlg2.result() == 0
+        dlg2.deleteLater()
+        dlg.deleteLater()
+    finally:
+        win.close()
+        QApplication.processEvents()
+
+    win2 = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        assert win2.act_export.shortcut().toString() == "Ctrl+Alt+E"
+        assert win2.act_redo.shortcuts() == []
+        assert win2._layout_actions["builtin:develop"].shortcut().toString() == "Ctrl+Alt+9"
+        win2._set_shortcut_overrides({})
+        assert win2.act_export.shortcut().toString() == "Ctrl+E"
+        assert [s.toString() for s in win2.act_redo.shortcuts()] == ["Ctrl+Shift+Z", "Ctrl+Y"]
+    finally:
+        win2.close()
+        QApplication.processEvents()
+
+
+def test_filmstrip_wheel_modes_and_preferences(qapp, tmp_path, monkeypatch):
+    from PIL import Image
+    from darkframe.ui.main_window import MainWindow
+    from darkframe.ui import dialogs as D
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    folder = tmp_path / "imgs"; folder.mkdir()
+    for i in range(6):
+        Image.new("RGB", (64, 48), (50 + i * 20, 80, 120)).save(folder / f"img_{i}.png")
+    win = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        win.resize(900, 600)
+        win.show()
+        win.open_folder(str(folder))
+        deadline = time.time() + 15.0
+        while time.time() < deadline and win.model.rowCount() < 6:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert win.model.rowCount() == 6
+        first, second, third = (win.model.record(i).path for i in range(3))
+        win._set_view_mode("viewer")
+        win._select_path(first)
+        QApplication.processEvents()
+
+        def wheel(delta, mods=Qt.NoModifier):
+            ev = QWheelEvent(QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, delta),
+                             Qt.NoButton, mods, Qt.NoScrollPhase, False)
+            win.filmstrip.wheelEvent(ev)
+
+        win._set_filmstrip_wheel_mode("advance")
+        assert win.filmstrip.wheel_mode == "advance"
+        wheel(-120)
+        QApplication.processEvents()
+        assert win.current_path == second
+        cur = win.current_path
+        wheel(-120, Qt.AltModifier)  # Alt scrolls the strip, does not change selection
+        QApplication.processEvents()
+        assert win.current_path == cur
+        win._set_filmstrip_wheel_mode("scroll")
+        wheel(-120)
+        QApplication.processEvents()
+        assert win.current_path == cur
+        wheel(-120, Qt.AltModifier)  # Alt advances in scroll mode
+        QApplication.processEvents()
+        assert win.current_path == third
+        pr = D.PreferencesDialog(None, {"filmstrip_wheel_mode": "scroll"})
+        assert pr.values()["filmstrip_wheel_mode"] == "scroll"
+        pr.deleteLater()
+    finally:
+        win.close()
+        win.deleteLater()
         QApplication.processEvents()

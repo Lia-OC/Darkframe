@@ -212,7 +212,15 @@ QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe -m pytest -q
 # 261 tests with sample corpus; pure unit tests run without samples (GPU parity tests run when a GPU backend is available)
 ```
 
-## Keyboard shortcuts
+## ## Keyboard shortcuts
+
+All action shortcuts are remappable from **Options ▸ Controls / Shortcuts…**
+(click a shortcut cell and press the new combination; **Clear Selected**
+disables one, **Reset All to Defaults** restores the built-ins). Fixed gestures
+(Space + drag pan, `[` / `]` brush size, `Esc` cancel, `+` / `-` viewer zoom) are
+listed at the bottom of the dialog. The filmstrip mouse-wheel behaviour is
+configurable in **Options ▸ Options…**: advance image on wheel (default; Alt
+scrolls the strip) or scroll the strip on wheel (Alt advances the image).
 
 `0`–`5` rating · `Shift+1`–`9`/`0` colour labels · `Ctrl+S` save sidecar · `Ctrl+E` export · `Ctrl+P` print ·
 `Ctrl+X`/`C`/`V` cut/copy/paste files · `F2` rename · `Del` Recycle Bin ·
