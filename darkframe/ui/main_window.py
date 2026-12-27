@@ -1646,14 +1646,20 @@ class MainWindow(QMainWindow):
 
     def _open_custom_theme_dialog(self):
         dlg = CustomThemeDialog(self, current_theme_id(), preview_cb=self._preview_theme_live)
-        res = dlg.exec()
-        if res == CustomThemeDialog.Accepted and dlg.saved_theme_id:
+        try:
+            res = dlg.exec()
+            saved_theme_id = dlg.saved_theme_id
+            deleted_theme_ids = list(dlg.deleted_theme_ids)
+            orig_theme_id = dlg._orig_theme_id
+        finally:
+            dlg.deleteLater()
+        if res == CustomThemeDialog.Accepted and saved_theme_id:
             self._rebuild_themes_menu()
-            self._apply_theme(dlg.saved_theme_id, persist=True)
+            self._apply_theme(saved_theme_id, persist=True)
         else:
-            if dlg.deleted_theme_ids:
+            if deleted_theme_ids:
                 self._rebuild_themes_menu()
-            self._apply_theme(dlg._orig_theme_id, persist=False)
+            self._apply_theme(orig_theme_id, persist=False)
 
     def _set_navigator_visible(self, visible: bool, mark_dirty: bool = True):
         on = bool(visible)
@@ -3494,9 +3500,12 @@ class MainWindow(QMainWindow):
         if not targets:
             return
         dlg = BatchRenameDialog(self, [r.path for r in targets])
-        if dlg.exec() != BatchRenameDialog.Accepted:
-            return
-        vals = dlg.values()
+        try:
+            if dlg.exec() != BatchRenameDialog.Accepted:
+                return
+            vals = dlg.values()
+        finally:
+            dlg.deleteLater()
         from ..model import fileops
         try:
             res = fileops.batch_rename_files([r.path for r in targets], vals["template"],
@@ -3561,9 +3570,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Merge Selected", "Select at least 2 images to merge.")
             return
         dlg = MergeDialog(self, [r.path for r in targets])
-        if dlg.exec() != MergeDialog.Accepted:
-            return
-        vals = dlg.values()
+        try:
+            if dlg.exec() != MergeDialog.Accepted:
+                return
+            vals = dlg.values()
+        finally:
+            dlg.deleteLater()
         progress = QProgressDialog("Aligning & merging frames into 16-bit TIFF…", None, 0,
                                    len(targets) * 2 + 1, self)
         progress.setWindowTitle("Multi-Frame Merge")
@@ -3602,9 +3614,12 @@ class MainWindow(QMainWindow):
         all_recs = [r for r in all_recs if r is not None]
         start_dir = getattr(self, "current_folder", os.path.expanduser("~"))
         dlg = GpxGeotagDialog(self, len(sel), len(all_recs), start_dir=start_dir)
-        if dlg.exec() != GpxGeotagDialog.Accepted:
-            return
-        vals = dlg.values()
+        try:
+            if dlg.exec() != GpxGeotagDialog.Accepted:
+                return
+            vals = dlg.values()
+        finally:
+            dlg.deleteLater()
         targets = sel if vals["scope"] == "selected" else all_recs
         if not targets:
             return
@@ -3805,9 +3820,12 @@ class MainWindow(QMainWindow):
         if self._clipboard_adj is None or not self.current_path:
             return
         dlg = SelectivePasteDialog(self, self._clipboard_adj)
-        if dlg.exec() != SelectivePasteDialog.Accepted:
-            return
-        secs = dlg.selected_sections()
+        try:
+            if dlg.exec() != SelectivePasteDialog.Accepted:
+                return
+            secs = dlg.selected_sections()
+        finally:
+            dlg.deleteLater()
         if secs:
             self._paste_sections_to_selection(secs)
 
@@ -5045,14 +5063,19 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _open_slideshow_options(self):
         dlg = SlideshowOptionsDialog(self, self._slideshow_opts)
-        if dlg.exec() != SlideshowOptionsDialog.Accepted:
-            return
-        self._slideshow_opts = dlg.values()
+        try:
+            if dlg.exec() != SlideshowOptionsDialog.Accepted:
+                return
+            opts = dlg.values()
+            start_now = bool(dlg.start_immediately)
+        finally:
+            dlg.deleteLater()
+        self._slideshow_opts = opts
         for k, v in self._slideshow_opts.items():
             self.settings.setValue(f"slideshow_{k}", v)
         self._slideshow_opts["interval_s"] = _cfg_float(self._slideshow_opts.get("interval_s"), 3.0, 1.0, 60.0)
         self._slideshow_timer.setInterval(int(round(self._slideshow_opts["interval_s"] * 1000)))
-        if dlg.start_immediately:
+        if start_now:
             self._start_slideshow()
 
     def _toggle_slideshow(self):
@@ -5180,11 +5203,14 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Export", "Select one or more images first.")
             return
         dlg = ExportDialog(self, paths, self._defaults_for_export())
-        if dlg.exec() != ExportDialog.Accepted:
-            return
-        values = dlg.values()
-        self._persist_export_settings(values)
-        self._run_export(paths, values, dlg)
+        try:
+            if dlg.exec() != ExportDialog.Accepted:
+                return
+            values = dlg.values()
+            self._persist_export_settings(values)
+            self._run_export(paths, values, dlg)
+        finally:
+            dlg.deleteLater()
 
     def _save_as(self):
         paths = [self.current_path] if self.current_path else []
@@ -5192,11 +5218,14 @@ class MainWindow(QMainWindow):
             return
         dlg = ExportDialog(self, paths, self._defaults_for_export())
         dlg.setWindowTitle("Save As")
-        if dlg.exec() != ExportDialog.Accepted:
-            return
-        values = dlg.values()
-        self._persist_export_settings(values)
-        self._run_export(paths, values, dlg)
+        try:
+            if dlg.exec() != ExportDialog.Accepted:
+                return
+            values = dlg.values()
+            self._persist_export_settings(values)
+            self._run_export(paths, values, dlg)
+        finally:
+            dlg.deleteLater()
 
     def _run_export(self, paths: list[str], values: dict, dlg: ExportDialog):
         self._flush_history()
@@ -5279,9 +5308,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Print", "A print render job is already running.")
             return
         opt_dlg = PrintOptionsDialog(self, count=len(targets))
-        if opt_dlg.exec() != PrintOptionsDialog.Accepted:
-            return
-        opts = opt_dlg.values()
+        try:
+            if opt_dlg.exec() != PrintOptionsDialog.Accepted:
+                return
+            opts = opt_dlg.values()
+        finally:
+            opt_dlg.deleteLater()
         from PySide6.QtPrintSupport import QPrintDialog, QPrinter
         printer = QPrinter(QPrinter.HighResolution)
         printer.setDocName(os.path.splitext(os.path.basename(targets[0]))[0])
@@ -5449,8 +5481,10 @@ class MainWindow(QMainWindow):
                                            int(thumbs.get_max_cache_mb()), 64, 4096),
             "use_gpu": bool(self.settings.value("use_gpu", True, type=bool)),
         })
-        if dlg.exec() == PreferencesDialog.Accepted:
-            v = dlg.values()
+        res = dlg.exec()
+        v = dlg.values() if res == PreferencesDialog.Accepted else None
+        dlg.deleteLater()
+        if v is not None:
             for k, val in v.items():
                 self.settings.setValue(k, val)
             thumbs.set_max_cache_mb(v.get("thumb_cache_max_mb", 512))

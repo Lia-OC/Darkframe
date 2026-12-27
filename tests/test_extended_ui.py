@@ -13,7 +13,7 @@ if os.path.isdir(r"C:\Windows\Fonts"):
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QEvent, QMimeData, QPointF, QSettings, Qt, QUrl  # noqa: E402
+from PySide6.QtCore import QEvent, QMimeData, QPointF, QSettings, Qt, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QEnterEvent, QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
@@ -502,3 +502,79 @@ def test_draw_glyph_direct_painter_and_mainwindow_corrupt_settings(qapp, tmp_pat
         for k in bad:
             s.remove(k)
         s.sync()
+
+def test_modal_dialogs_keep_values_after_exec(qapp, tmp_path, monkeypatch):
+    """Regression: WA_DeleteOnClose must not destroy dialogs before callers read them."""
+    from darkframe.ui import dialogs as D
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    src = tmp_path / "a.jpg"
+    src.write_bytes(b"x")
+    dest = tmp_path / "out"
+    dest.mkdir()
+
+    dlg = D.ExportDialog(None, [str(src)], {"dest_dir": str(dest)})
+    QTimer.singleShot(50, dlg._accept)
+    assert dlg.exec() == D.ExportDialog.Accepted
+    vals = dlg.values()
+    assert vals["dest_dir"] == str(dest)
+    assert dlg.dest_for(str(src), vals, 0) == str(dest / "a_edited.jpg")
+    dlg.deleteLater()
+
+    pr = D.PreferencesDialog(None, {})
+    QTimer.singleShot(50, pr.accept)
+    assert pr.exec() == D.PreferencesDialog.Accepted
+    assert 1 <= pr.values()["export_quality"] <= 100
+    pr.deleteLater()
+
+    br = D.BatchRenameDialog(None, [str(src)])
+    QTimer.singleShot(50, br.accept)
+    assert br.exec() == D.BatchRenameDialog.Accepted
+    assert "template" in br.values()
+    br.deleteLater()
+
+    sl = D.SlideshowOptionsDialog(None, {})
+    QTimer.singleShot(50, sl.accept)
+    assert sl.exec() == D.SlideshowOptionsDialog.Accepted
+    assert "interval_s" in sl.values()
+    sl.deleteLater()
+    QApplication.processEvents()
+
+
+def test_mainwindow_export_after_modal_dialog_accept(qapp, tmp_path, monkeypatch):
+    """End-to-end regression: Export -> modal accept -> worker writes the output file."""
+    from PIL import Image
+    from darkframe.ui.main_window import MainWindow
+    from darkframe.ui import dialogs as D
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    src_dir = tmp_path / "src"
+    dest_dir = tmp_path / "dest"
+    src_dir.mkdir()
+    dest_dir.mkdir()
+    src = src_dir / "sample.png"
+    Image.new("RGB", (120, 90), (90, 120, 150)).save(src)
+
+    win = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        win.current_path = str(src)
+        win.current_adj = A.default_adjustments()
+        def auto_accept():
+            dlg = QApplication.activeModalWidget()
+            if isinstance(dlg, D.ExportDialog):
+                dlg.dest_edit.setText(str(dest_dir))
+                dlg.format_combo.setCurrentIndex(max(0, dlg.format_combo.findData("jpeg")))
+                dlg._accept()
+        QTimer.singleShot(80, auto_accept)
+        win._export()
+        target = dest_dir / "sample_edited.jpg"
+        deadline = time.time() + 15.0
+        while time.time() < deadline and not target.exists():
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert target.is_file() and target.stat().st_size > 500
+        if win._export_worker is not None:
+            win._export_worker.wait(5000)
+        assert "Exported 1 of 1 image" in win.status_msg.text()
+    finally:
+        win.close()
+        QApplication.processEvents()

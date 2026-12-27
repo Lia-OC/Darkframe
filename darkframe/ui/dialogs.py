@@ -60,14 +60,24 @@ def _safe_float(value, default: float, lo: float | None = None, hi: float | None
 
 
 class _DarkframeDialog(QDialog):
-    """Base dialog that frees itself when closed so modal dialogs don't leak."""
+    """Base dialog that frees itself when closed so modal dialogs don't leak.
+
+    Dialogs whose callers read values/state after ``exec()`` returns set
+    ``_auto_delete_on_close = False`` and call ``deleteLater()`` themselves;
+    Qt otherwise deletes the C++ object before ``exec()`` returns.
+    """
+
+    _auto_delete_on_close = True
 
     def __init__(self, parent=None, *args, **kwargs):
         super().__init__(parent, *args, **kwargs)
-        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        if self._auto_delete_on_close:
+            self.setAttribute(Qt.WA_DeleteOnClose, True)
 
 
 class ExportDialog(_DarkframeDialog):
+    _auto_delete_on_close = False
+
     def __init__(self, parent, paths: list[str], settings: dict | None = None):
         super().__init__(parent)
         self.setWindowTitle("Export / Save As")
@@ -603,6 +613,8 @@ class _PrintPreviewCanvas(QWidget):
 
 
 class PrintOptionsDialog(_DarkframeDialog):
+    _auto_delete_on_close = False
+
     def __init__(self, parent, count: int = 1):
         super().__init__(parent)
         count = _safe_int(count, 1, 1)
@@ -716,6 +728,8 @@ class PrintOptionsDialog(_DarkframeDialog):
 
 class SelectivePasteDialog(_DarkframeDialog):
     """Choose which adjustment sections to paste from the clipboard (2-column grid)."""
+    _auto_delete_on_close = False
+
 
     def __init__(self, parent, clipboard_adj: dict):
         super().__init__(parent)
@@ -781,6 +795,8 @@ class SelectivePasteDialog(_DarkframeDialog):
 
 class BatchRenameDialog(_DarkframeDialog):
     """Batch-rename selected images (+ paired .xmp sidecars) with live preview table."""
+    _auto_delete_on_close = False
+
 
     def __init__(self, parent, paths: list[str]):
         super().__init__(parent)
@@ -877,6 +893,8 @@ class BatchRenameDialog(_DarkframeDialog):
 
 class MergeDialog(_DarkframeDialog):
     """Multi-Frame Merge dialog (Noise Reduction Stack, 2x Super-Resolution, HDR Fusion)."""
+    _auto_delete_on_close = False
+
 
     def __init__(self, parent, paths: list[str]):
         super().__init__(parent)
@@ -979,6 +997,8 @@ class MergeDialog(_DarkframeDialog):
 
 class GpxGeotagDialog(_DarkframeDialog):
     """Offline GPX track log picker and EXIF timestamp auto-geotagger."""
+    _auto_delete_on_close = False
+
 
     def __init__(self, parent, selected_count: int, folder_count: int, start_dir: str = ""):
         super().__init__(parent)
@@ -1091,6 +1111,8 @@ class GpxGeotagDialog(_DarkframeDialog):
 
 class SlideshowOptionsDialog(_DarkframeDialog):
     """Slideshow timing, loop, EXIF HUD overlay, and offline voice memo options."""
+    _auto_delete_on_close = False
+
 
     def __init__(self, parent, opts: dict):
         super().__init__(parent)
@@ -1214,6 +1236,8 @@ class DeleteConfirmDialog(_DarkframeDialog):
 
 
 class PreferencesDialog(_DarkframeDialog):
+    _auto_delete_on_close = False
+
     def __init__(self, parent, settings: dict):
         super().__init__(parent)
         settings = settings if isinstance(settings, dict) else {}
@@ -1478,6 +1502,7 @@ class AboutDialog(QMessageBox):
 
 class CustomThemeDialog(_DarkframeDialog):
     """Interactive offline theme customizer with live preview and local JSON persistence."""
+    _auto_delete_on_close = False
 
     def __init__(self, parent, current_theme_id: str, preview_cb=None):
         super().__init__(parent)
