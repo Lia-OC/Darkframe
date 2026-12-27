@@ -853,7 +853,9 @@ def _map_card_crop_through_warp(rgb: np.ndarray, card_crop, geom: dict,
 def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
                   include_straighten: bool = False, meta: dict | None = None,
                   base_adj: dict | None = None,
-                  include_card_crop: bool = False) -> AutoEditProposal:
+                  include_card_crop: bool = False,
+                  ai_denoise: bool = False,
+                  ai_model: str = "nafnet") -> AutoEditProposal:
     """Inspect `rgb` and propose a complete, non-destructive Darkframe adjustment tree.
 
     Preserves user geometry (rotation/crop), retouch spots/control points, and lens
@@ -1279,7 +1281,28 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
             adj["noise_reduction"]["luminance"] = nr_lum_s
             adj["noise_reduction"]["color"] = nr_col_s
             adj["noise_reduction"]["edge"] = 35.0 if used_mode == "card_document" else 22.0
-            changes.append(f"Noise Reduction (Lum {int(round(nr_lum_s))}, Col {int(round(nr_col_s))})")
+            ai_used = False
+            if ai_denoise and s > 0.0:
+                _mid = str(ai_model or "nafnet").strip().lower()
+                if _mid not in ("nafnet", "nind"):
+                    _mid = "nafnet"
+                try:
+                    from . import neural_denoise as _ND
+                    _ai_ok = _ND.is_available(_mid)
+                except Exception:  # noqa: BLE001
+                    _ai_ok = False
+                if _ai_ok:
+                    _blend = round(float(np.clip(50.0 * s, 0.0, 100.0)), 1)
+                    adj["noise_reduction"]["ai_model"] = _mid
+                    adj["noise_reduction"]["ai_blend"] = _blend
+                    _ai_name = "NAFNet width-32" if _mid == "nafnet" else "NIND UNet"
+                    changes.append(f"AI Denoise: {_ai_name} ({int(round(_blend))}% blend)")
+                    ai_used = True
+                else:
+                    _ai_name = "NAFNet width-32" if _mid == "nafnet" else "NIND UNet"
+                    findings.append(f"AI Denoise ({_ai_name}) unavailable — using classical noise reduction")
+            if not ai_used:
+                changes.append(f"Noise Reduction (Lum {int(round(nr_lum_s))}, Col {int(round(nr_col_s))})")
 
     # ---- 8. Optional Auto-Straighten, Card Perspective Deskew & Auto-Crop ----
     if (not flat_image) and include_straighten and 0.5 <= abs(info.tilt_deg) <= 8.0:

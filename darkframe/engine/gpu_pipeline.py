@@ -46,6 +46,12 @@ def _geometry_active(geom: dict) -> bool:
 
 
 def _nr_active(nr: dict) -> bool:
+    if str(nr.get("ai_model", "") or "").strip().lower() in ("nafnet", "nind"):
+        try:
+            if float(nr.get("ai_blend", 50.0)) > 1e-4:
+                return True
+        except (TypeError, ValueError):
+            pass
     return any(abs(float(nr.get(k, 0.0))) > 1e-4
                for k in ("luminance", "color", "sharpness", "edge", "astro", "moire"))
 

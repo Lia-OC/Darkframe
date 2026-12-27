@@ -1003,6 +1003,15 @@ def _ycc_to_rgb(y, cr, cb):
 
 def apply_noise_reduction(img, nr: dict, ctx: dict):
     """Returns None when the selected combination needs the CPU path."""
+    ai_model = str(nr.get("ai_model", "") or "").strip().lower()
+    try:
+        ai_blend = float(nr.get("ai_blend", 50.0))
+    except (TypeError, ValueError):
+        ai_blend = 50.0
+    if ai_model in ("nafnet", "nind") and ai_blend > 1e-4:
+        # Neural models run locally via ONNX Runtime / OpenCV on the CPU side
+        # (the GPU pipeline falls back at this stage to ops.apply_noise_reduction).
+        return None
     luma_amt = float(nr.get("luminance", 0.0))
     color_amt = float(nr.get("color", 0.0))
     moire = float(nr.get("moire", 0.0))

@@ -62,6 +62,19 @@ from .workers import (BatchAutoEditWorker, BatchExportWorker, FolderScanWorker, 
 _LOG = get_logger("ui.main_window")
 
 
+def _cfg_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    s = str(value or "").strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    return bool(default)
+
+
 def _cfg_int(value, default: int, lo: int | None = None, hi: int | None = None) -> int:
     try:
         if isinstance(value, bool):
@@ -803,6 +816,13 @@ class MainWindow(QMainWindow):
         hl.addWidget(self.histogram)
 
         self.auto_panel = AutoEditPanel(self)
+        self.auto_panel.aiDenoiseChanged.connect(self._on_auto_ai_changed)
+        try:
+            _ai_en = _cfg_bool(self.settings.value("auto_edit_ai_denoise", False), False)
+            _ai_mid = str(self.settings.value("auto_edit_ai_model", "nafnet") or "nafnet")
+            self.auto_panel.set_ai_denoise(_ai_en, _ai_mid)
+        except Exception:
+            self.auto_panel.set_ai_denoise(False, "nafnet")
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self.panel, "Edit")
@@ -4409,14 +4429,27 @@ class MainWindow(QMainWindow):
             _LOG.debug("Auto-edit baseline develop fallback: %s", exc)
             return self._after_rgb
 
+    def _on_auto_ai_changed(self, enabled: bool, model: str) -> None:
+        try:
+            self.settings.setValue("auto_edit_ai_denoise", bool(enabled))
+            self.settings.setValue("auto_edit_ai_model", "nind" if str(model) == "nind" else "nafnet")
+        except Exception:
+            pass
+
     def _run_auto_edit(self, mode: str, strength: float, include_straighten: bool,
-                       apply_changes: bool = True):
+                       apply_changes: bool = True,
+                       ai_denoise: bool | None = None,
+                       ai_model: str | None = None):
         if not self.current_path:
             self.status_msg.setText("Select an image first to run Auto-Edit.")
             return
         if self._auto_edit_worker is not None and self._auto_edit_worker.isRunning():
             self.status_msg.setText("Auto-Edit is already analyzing…")
             return
+        if ai_denoise is None:
+            ai_denoise = self.auto_panel.ai_denoise_enabled()
+        if ai_model is None:
+            ai_model = self.auto_panel.ai_model()
         self._auto_edit_gen += 1
         gen = self._auto_edit_gen
         path = self.current_path
@@ -4428,9 +4461,14 @@ class MainWindow(QMainWindow):
             include_card_crop=self.auto_panel.auto_crop_card_enabled(),
             max_side=min(int(getattr(self.service, "max_side", 1600) or 1600), 1400),
             parent=self,
+            ai_denoise=bool(ai_denoise),
+            ai_model=str(ai_model or "nafnet"),
         )
         self._auto_edit_worker = worker
-        self.status_msg.setText("Analyzing image…")
+        if ai_denoise:
+            self.status_msg.setText(f"Analyzing image (AI Denoise: {'NIND UNet' if ai_model == 'nind' else 'NAFNet width-32'})…")
+        else:
+            self.status_msg.setText("Analyzing image…")
 
         def on_ready(rgen, rpath, proposal, err):
             if worker is self._auto_edit_worker:
@@ -4465,7 +4503,13 @@ class MainWindow(QMainWindow):
             )
 
     def _run_batch_auto_edit(self, mode: str, strength: float, include_straighten: bool,
-                             include_card_crop: bool):
+                             include_card_crop: bool,
+                             ai_denoise: bool | None = None,
+                             ai_model: str | None = None):
+        if ai_denoise is None:
+            ai_denoise = self.auto_panel.ai_denoise_enabled()
+        if ai_model is None:
+            ai_model = self.auto_panel.ai_model()
         targets = self._selected_records()
         if not targets:
             self.status_msg.setText("Select one or more images to run Batch Auto-Edit.")
@@ -4480,7 +4524,7 @@ class MainWindow(QMainWindow):
         worker = BatchAutoEditWorker(
             paths, self.catalog.path, mode=mode, strength=strength,
             include_straighten=include_straighten, include_card_crop=include_card_crop,
-            parent=self,
+            parent=self, ai_denoise=bool(ai_denoise), ai_model=str(ai_model or "nafnet"),
         )
         self._batch_auto_worker = worker
         _btoken = self._begin_status_task(f"Batch Auto-Edit ({len(paths)} photo(s))…", len(paths), worker.cancel)

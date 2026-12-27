@@ -18,7 +18,7 @@ darkframe/                 the application (Python 3.11, PySide6, rawpy/LibRaw)
   ui/                   main window, thumbnail grid, viewer, edit palette, dialogs
 docs/                   architecture, algorithms, research and QA notes
 tools/                  benchmark, parity-check, calibration and Windows build scripts
-tests/                  261 tests with qa/sample_images (engine, colour/ICC, improvements incl. optional torch/torch-CPU parity, no-network guard, review regressions, extended ops/IO/model/UI coverage, UI workflows); pure unit tests run without samples
+tests/                  280 tests with qa/sample_images (engine, colour/ICC, improvements incl. optional torch/torch-CPU parity, no-network guard, review regressions, extended ops/IO/model/UI coverage, UI workflows); pure unit tests run without samples
 qa/                     QA screenshots + sample images used by tests
 ```
 
@@ -69,7 +69,7 @@ thumbnail size and filmstrip state persist across restarts. Utility bar visibili
 | LCH | Master Lightness, **Color Lightness**, Chroma, and Hue curves for 9 colour ranges (with 60°/120°/180° hue range selector & rainbow midline), exclude gray |
 | Light & Color | brightness, contrast, highlight protection (with >1.0 RAW headroom recovery), shadow protection, D-Lighting HS, saturation |
 | Sharpness | Sharpening or Unsharp Mask (intensity, radius, threshold, **RGB / R / G / B / C / M / Y channel weights**) |
-| Noise Reduction | 4 distinct methods (Camera's NR / Faster / Better Quality / Better Quality 2013 NLM), luminance, colour, sharpness, edge, standalone astro hot-pixel NR, colour-moiré reduction |
+| Noise Reduction | 4 distinct classical methods (Camera's NR / Faster / Better Quality / Better Quality 2013 NLM), luminance, colour, sharpness, edge, standalone astro hot-pixel NR, colour-moiré reduction; **Auto-Edit AI Denoise**: on/off toggle with **NAFNet width-32 (MIT)** or **NIND UNet (GPL-3.0)** selection, local ONNX inference at 50 % blend |
 | Portrait | skin softening, portrait impression balance (brightness/hue), auto red-eye |
 | Touch-up | Local colour control points (colour similarity gate, **Show Affected Area** live selection mask, per-point enable/reset, size, brightness, contrast, saturation, hue, warmth), retouch brush / dust-spot removal, reference-frame image dust-off, red-eye pick |
 | Multi-Frame Merge | **Noise Reduction Stack**, **2× Super-Resolution**, and **Mertens HDR Exposure Fusion** outputting 16-bit LZW TIFF with ICC + EXIF + GPS |
@@ -127,7 +127,9 @@ is sent off the machine. See
 [`docs/research/gpu-acceleration.md`](docs/research/gpu-acceleration.md) and
 [`docs/research/rd-pass-6.md`](docs/research/rd-pass-6.md).
 
-**Default original view & Auto-Edit tab** — opening or previewing an image with no saved adjustments never applies edits: RAW files show the selected file's own embedded camera preview (full-resolution 1:1 on zoom), and raster files display unchanged. Previously saved non-default sidecar edits are still loaded and rendered as before. The develop pipeline and adjustments run only after you change a control manually. All automatic-editing tools live in the dedicated **Auto-Edit** right-dock tab under the **Auto-Edit (Smart Enhance)** section (Scene Mode, Strength, auto-straighten/crop, Analyze, Auto-Edit, Batch Auto-Edit) and nothing runs automatically on load or preview.
+**Default original view & Auto-Edit tab** — opening or previewing an image with no saved adjustments never applies edits: RAW files show the selected file's own embedded camera preview (full-resolution 1:1 on zoom), and raster files display unchanged. Previously saved non-default sidecar edits are still loaded and rendered as before. The develop pipeline and adjustments run only after you change a control manually. All automatic-editing tools live in the dedicated **Auto-Edit** right-dock tab under the **Auto-Edit (Smart Enhance)** section (Scene Mode, Strength, **AI Denoise on/off + NAFNet width-32 / NIND UNet model selector**, auto-straighten/crop, Analyze, Auto-Edit, Batch Auto-Edit) and nothing runs automatically on load or preview.
+
+**AI Denoise (Auto-Edit)** — an optional **AI Denoise** checkbox in **Auto-Edit (Smart Enhance)** with two individually selectable local neural models: **NAFNet width-32 (MIT)** and **NIND UNet (GPL-3.0)** (both credited in **About** and `THIRD_PARTY_NOTICES.md`). When enabled and Auto-Edit detects noise, it proposes `noise_reduction.ai_model` with a 50 % blend of model output and original pixels (scaled by the Auto-Edit Strength slider); the classical luminance/colour/edge values are retained as an automatic fallback if the model or runtime is unavailable. Inference is fully offline — bundled ONNX models run through ONNX Runtime with DirectML on Windows (CUDA if present, CPU fallback) or OpenCV DNN CPU; no downloads or network calls. Selection persists in settings, works with Batch Auto-Edit, and is stored non-destructively in the XMP sidecar. Benchmarks and model/credit details: [`docs/research/neural-denoising.md`](docs/research/neural-denoising.md), `darkframe/assets/models/MODELS.md`.
 
 **Auto-Edit scene intelligence (manual, in the Auto-Edit tab)** — analyzes the rendered image for exposure,
 white balance cast, noise/sharpness, skin coherence, sky/foliage, card/document
@@ -198,6 +200,10 @@ uv pip install --python .venv/Scripts/python.exe cupy-cuda12x nvidia-cuda-runtim
 #   Intel Arc (XPU):       install the Intel/PyTorch XPU wheel (or torch-directml on Windows)
 #   AMD/Intel Windows:     uv pip install torch-directml
 #   Apple Silicon (MPS):   standard macOS arm64 PyTorch wheel
+# optional neural denoise runtime (bundled in frozen Windows builds):
+#   uv pip install --python .venv/Scripts/python.exe onnxruntime-directml
+#   (models are bundled under darkframe/assets/models; without ONNX Runtime
+#    the app falls back to OpenCV DNN CPU or classical noise reduction)
 # optional HE/HE* NEF decoder (TicoRAW → cached DNG; Rust toolchain required)
 cargo install --locked ticoraw-cli
 .venv/Scripts/python.exe -m darkframe.app
@@ -209,7 +215,7 @@ cargo install --locked ticoraw-cli
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe -m pytest -q
-# 261 tests with sample corpus; pure unit tests run without samples (GPU parity tests run when a GPU backend is available)
+# 280 tests with sample corpus; pure unit tests run without samples (GPU parity tests run when a GPU backend is available)
 ```
 
 ## ## Keyboard shortcuts
@@ -230,6 +236,20 @@ undo/redo · `Ctrl+Shift+C/V` copy/paste adjustments · `Ctrl+U` revert to origi
 brush · `P` colour control point · `T` grey point · `G` grid · `K` focus point · `H` highlights ·
 `S` shadows · `F` filmstrip · `Ctrl+B` before/after · `Ctrl+0`/`1`/`2` fit / 100 % / fit short edge · `←/→`
 previous/next · `F11` fullscreen · `Esc` cancel tool / stop slideshow.
+
+## Credits & third-party models
+
+- **NAFNet width-32** — Megvii Research (Liangyu Chen, Xiaojie Chu, Xiangyu
+  Zhang, Jian Sun), *Simple Baselines for Image Restoration* (ECCV 2022).
+  MIT License; weights converted from the darktable-ai model package (SIDD
+  training data, MIT). See `darkframe/assets/models/LICENSE-NAFNet.txt`.
+- **NIND UNet** — Benoit Brummer (UCLouvain), *Natural Image Noise Dataset*
+  (CVPR Workshops 2019). GPL-3.0; ONNX weights from the darktable-ai model
+  package. See `darkframe/assets/models/LICENSE-NIND-GPL-3.0.txt`.
+- **ONNX Runtime / DirectML** — MIT (Microsoft / Linux Foundation).
+
+Full notices and provenance: `THIRD_PARTY_NOTICES.md` and
+`darkframe/assets/models/MODELS.md`.
 
 ## Licence
 

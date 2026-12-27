@@ -11,6 +11,13 @@ datas = [
     (_ICON_PNG, 'darkframe/assets'),
     (_ICON_ICO, 'darkframe/assets'),
 ]
+# Bundled neural Auto-Edit models (NAFNet MIT / NIND GPL-3.0) + license texts.
+_MODELS_DIR = os.path.join(_ROOT, 'darkframe', 'assets', 'models')
+if os.path.isdir(_MODELS_DIR):
+    for _fn in sorted(os.listdir(_MODELS_DIR)):
+        _mp = os.path.join(_MODELS_DIR, _fn)
+        if os.path.isfile(_mp):
+            datas.append((_mp, 'darkframe/assets/models'))
 binaries = []
 hiddenimports = [
     'PySide6.QtPrintSupport',
@@ -93,6 +100,16 @@ try:
 except Exception:
     pass
 
+# Optional neural denoise inference runtime (DirectML on Windows, CPU fallback).
+# When installed in the build venv it is bundled; the app falls back to OpenCV
+# DNN (CPU) or classical denoise when it is absent.
+try:
+    import onnxruntime as _ort  # noqa: F401
+    tmp_ret = collect_all('onnxruntime')
+    datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+except Exception:
+    pass
+
 
 a = Analysis(
     [os.path.join(_ROOT, 'launcher.py')],
@@ -134,6 +151,10 @@ def _keep_binary(entry):
     norm = '/' + entry[0].replace('\\', '/').lower()
     base = os.path.basename(norm)
     if 'opencv_videoio_ffmpeg' in base or base.startswith('_imagingtk'):
+        return False
+    # PyTorch is excluded by Analysis (optional, not bundled in the frozen app);
+    # drop stray torch/lib DLLs that onnxruntime transformer helpers can pull in.
+    if '/torch/' in norm or base in ('torch_cpu.dll', 'torch_python.dll', 'c10.dll', 'libiomp5md.dll'):
         return False
     if base in ('opengl32sw.dll', 'qt6network.dll', 'qtnetwork.pyd', 'tcl86t.dll', 'tk86t.dll'):
         return False

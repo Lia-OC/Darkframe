@@ -7,8 +7,8 @@ Auto-Edit.  The Edit tab remains manual-only adjustments.
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton, QScrollArea,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QHBoxLayout, QLabel, QPushButton,
+                               QRadioButton, QScrollArea, QVBoxLayout, QWidget)
 
 from ..engine import auto_edit as AE
 from .theme import make_icon
@@ -25,6 +25,7 @@ class AutoEditPanel(QScrollArea):
     autoEditAnalyzeRequested = Signal(str, float, bool)
     autoEditApplyRequested = Signal(str, float, bool)
     autoEditBatchRequested = Signal(str, float, bool, bool)
+    aiDenoiseChanged = Signal(bool, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -85,6 +86,46 @@ class AutoEditPanel(QScrollArea):
         )
         sec.add_row(self._auto_strength)
 
+        self._auto_ai_chk = TickCheckBox("AI Denoise (neural model)")
+        self._auto_ai_chk.setChecked(False)
+        self._auto_ai_chk.setToolTip(
+            "Use a bundled neural denoiser when Auto-Edit detects noise.\n"
+            "Runs locally with ONNX Runtime / DirectML (CPU fallback) at a 50% blend\n"
+            "with the original pixels. Models: NAFNet width-32 (MIT) and NIND UNet (GPL-3.0).\n"
+            "Off = classical noise reduction only."
+        )
+        self._auto_ai_chk.toggled.connect(self._emit_ai_changed)
+        sec.add_row(self._auto_ai_chk)
+
+        ai_model_row = QWidget()
+        al = QHBoxLayout(ai_model_row)
+        al.setContentsMargins(2, 0, 2, 2)
+        al.setSpacing(8)
+        ai_lbl = QLabel("Model")
+        ai_lbl.setObjectName("sliderName")
+        al.addWidget(ai_lbl)
+        self._auto_ai_group = QButtonGroup(self)
+        self._auto_ai_group.setExclusive(True)
+        self._auto_ai_nafnet = QRadioButton("NAFNet width-32")
+        self._auto_ai_nafnet.setToolTip(
+            "NAFNet width-32 (MIT) — balanced neural denoise trained on SIDD real camera noise;\n"
+            "credit: Megvii Research / darktable-ai model packaging."
+        )
+        self._auto_ai_nind = QRadioButton("NIND UNet")
+        self._auto_ai_nind.setToolTip(
+            "NIND UNet (GPL-3.0) — fast, stronger neural denoise trained on NIND real camera noise;\n"
+            "credit: Benoit Brummer (UCLouvain)."
+        )
+        self._auto_ai_group.addButton(self._auto_ai_nafnet, 0)
+        self._auto_ai_group.addButton(self._auto_ai_nind, 1)
+        self._auto_ai_nafnet.setChecked(True)
+        self._auto_ai_nafnet.toggled.connect(self._emit_ai_changed)
+        self._auto_ai_nind.toggled.connect(self._emit_ai_changed)
+        al.addWidget(self._auto_ai_nafnet)
+        al.addWidget(self._auto_ai_nind)
+        al.addStretch(1)
+        sec.add_row(ai_model_row)
+
         self._auto_straighten_chk = TickCheckBox("Auto-straighten tilted cards / horizons")
         self._auto_straighten_chk.setChecked(False)
         sec.add_row(self._auto_straighten_chk)
@@ -136,6 +177,37 @@ class AutoEditPanel(QScrollArea):
     def auto_crop_card_enabled(self) -> bool:
         return bool(getattr(self, "_auto_crop_card_chk", None) and self._auto_crop_card_chk.isChecked())
 
+    # ---- AI denoise selection (Auto-Edit) ----
+    def ai_denoise_enabled(self) -> bool:
+        return bool(getattr(self, "_auto_ai_chk", None) and self._auto_ai_chk.isChecked())
+
+    def ai_model(self) -> str:
+        if getattr(self, "_auto_ai_nind", None) is not None and self._auto_ai_nind.isChecked():
+            return "nind"
+        return "nafnet"
+
+    def set_ai_denoise(self, enabled: bool, model: str = "nafnet") -> None:
+        model = str(model or "nafnet").strip().lower()
+        if model not in ("nafnet", "nind"):
+            model = "nafnet"
+        chk = getattr(self, "_auto_ai_chk", None)
+        if chk is not None:
+            chk.blockSignals(True)
+            chk.setChecked(bool(enabled))
+            chk.blockSignals(False)
+        r_nf = getattr(self, "_auto_ai_nafnet", None)
+        r_ni = getattr(self, "_auto_ai_nind", None)
+        if r_nf is not None and r_ni is not None:
+            for r in (r_nf, r_ni):
+                r.blockSignals(True)
+            r_nf.setChecked(model == "nafnet")
+            r_ni.setChecked(model == "nind")
+            for r in (r_nf, r_ni):
+                r.blockSignals(False)
+
+    def _emit_ai_changed(self, *_args):
+        self.aiDenoiseChanged.emit(self.ai_denoise_enabled(), self.ai_model())
+
     def _emit_auto_analyze(self):
         mode = str(self._auto_mode_combo.currentData() or "auto")
         self.autoEditAnalyzeRequested.emit(
@@ -173,6 +245,15 @@ class AutoEditPanel(QScrollArea):
             f"Noise: <b>{a.noise_label}</b>"
             + (f" (ISO {a.iso})" if a.iso else "")
         )
+        _nr = (proposal.adjustments or {}).get("noise_reduction") or {}
+        _ai_mid = str(_nr.get("ai_model", "") or "")
+        if _ai_mid in ("nafnet", "nind"):
+            try:
+                _ai_blend = float(_nr.get("ai_blend", 50.0))
+            except (TypeError, ValueError):
+                _ai_blend = 50.0
+            _ai_lbl = "NAFNet width-32" if _ai_mid == "nafnet" else "NIND UNet"
+            meta_line += f" · AI Denoise: <b>{_ai_lbl}</b> ({int(round(_ai_blend))}%)"
         f_html = "<br>".join(f"• {x}" for x in proposal.findings[:4])
         c_html = "<br>".join(f"→ {x}" for x in proposal.changes_summary[:7])
         html = (

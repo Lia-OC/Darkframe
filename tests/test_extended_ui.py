@@ -36,6 +36,11 @@ def qapp(tmp_path_factory):
     yield app
 
 
+def _flush_deferred_deletes():
+    QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    QApplication.processEvents()
+
+
 def _mouse(widget, event_type, pos):
     ev = QMouseEvent(event_type, QPointF(*pos), widget.mapToGlobal(QPointF(*pos)),
                      Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
@@ -488,6 +493,7 @@ def test_draw_glyph_direct_painter_and_mainwindow_corrupt_settings(qapp, tmp_pat
         "workspace/last_state": "broken-state", "export_quality": "bad", "export_dpi": "nan",
         "export_format": "unknown", "export_bit_depth": "bad", "export_color_space": "nope",
         "export_resize_mode": "bogus", "use_gpu": "not-a-bool",
+        "auto_edit_ai_denoise": "maybe", "auto_edit_ai_model": 12345,
     }
     for k, v in bad.items():
         s.setValue(k, v)
@@ -751,3 +757,139 @@ def test_filmstrip_wheel_modes_and_preferences(qapp, tmp_path, monkeypatch):
         win.close()
         win.deleteLater()
         QApplication.processEvents()
+
+def test_auto_edit_ai_denoise_controls_persistence_and_about_credits(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from darkframe.ui.main_window import MainWindow, _app_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    s = _app_settings()
+    s.remove("auto_edit_ai_denoise"); s.remove("auto_edit_ai_model"); s.sync()
+    win = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        ap = win.auto_panel
+        assert ap._auto_ai_chk.text() == "AI Denoise (neural model)"
+        assert ap._auto_ai_nafnet.text() == "NAFNet width-32"
+        assert ap._auto_ai_nind.text() == "NIND UNet"
+        assert ap.ai_denoise_enabled() is False
+        assert ap.ai_model() == "nafnet"
+        # User toggles on and selects a different model -> persisted immediately.
+        ap._auto_ai_chk.setChecked(True)
+        QApplication.processEvents()
+        assert ap.ai_denoise_enabled() is True
+        assert s.value("auto_edit_ai_denoise", type=bool) is True
+        assert s.value("auto_edit_ai_model") == "nafnet"
+        ap._auto_ai_nind.setChecked(True)
+        QApplication.processEvents()
+        assert ap.ai_model() == "nind"
+        assert s.value("auto_edit_ai_model") == "nind"
+        # Loaded state does not re-emit/spam settings.
+        ap.set_ai_denoise(False, "bogus")
+        assert ap.ai_denoise_enabled() is False and ap.ai_model() == "nafnet"
+        # About dialog carries both model credits/licenses.
+        from darkframe.ui.dialogs import AboutDialog
+        ab = AboutDialog(win)
+        txt = ab.text()
+        assert "NAFNet width-32" in txt and "NIND UNet" in txt
+        assert "MIT" in txt and "GPL-3.0" in txt and "ONNX Runtime" in txt
+        ab.close(); ab.deleteLater(); _flush_deferred_deletes()
+    finally:
+        win.close(); win.deleteLater(); _flush_deferred_deletes()
+    # Persisted selection is restored in a new window (set true/nind again first).
+    s.setValue("auto_edit_ai_denoise", True); s.setValue("auto_edit_ai_model", "nind"); s.sync()
+    win2 = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        assert win2.auto_panel.ai_denoise_enabled() is True
+        assert win2.auto_panel.ai_model() == "nind"
+        assert win2.auto_panel._auto_ai_nind.isChecked() is True
+        # Panel summary includes the AI Denoise status for proposals.
+        prop = type("P", (), {})()
+        prop.analysis = type("A", (), {"focus_label": "Sharp", "sharpness_score": 88.0,
+                                       "noise_label": "High", "iso": 6400})()
+        prop.used_mode = "low_light"; prop.detected_scene = "low_light"; prop.strength = 100.0
+        prop.findings = ["High noise"]; prop.changes_summary = ["AI Denoise: NIND UNet (50% blend)"]
+        nr = A.default_adjustments()["noise_reduction"]
+        nr["ai_model"] = "nind"; nr["ai_blend"] = 50.0
+        prop.adjustments = {"noise_reduction": nr}
+        win2.auto_panel.set_auto_edit_proposal(prop, applied=True)
+        summary = win2.auto_panel._auto_summary_lbl.text()
+        assert "AI Denoise" in summary and "NIND UNet" in summary and "50%" in summary
+    finally:
+        win2.close(); win2.deleteLater(); _flush_deferred_deletes()
+        s.remove("auto_edit_ai_denoise"); s.remove("auto_edit_ai_model"); s.sync()
+
+
+def test_auto_edit_ai_denoise_renders_preview(qapp, tmp_path, monkeypatch):
+    """Apply Auto-Edit with NAFNet enabled on a noisy image and render the preview."""
+    from PIL import Image
+    from darkframe.engine import neural_denoise as ND
+    from darkframe.ui.main_window import MainWindow, _app_settings
+    if not ND.is_available("nafnet"):
+        pytest.skip("bundled NAFNet model or inference runtime unavailable")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    s = _app_settings()
+    s.remove("auto_edit_ai_denoise"); s.remove("auto_edit_ai_model"); s.sync()
+    folder = tmp_path / "noisy"; folder.mkdir()
+    rng = np.random.default_rng(7)
+    h, w = 160, 220
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = np.stack([0.10 + 0.5 * xx / w, 0.15 + 0.4 * yy / h, 0.2 + 0.25 * np.sin(xx / 25)], -1)
+    img = np.clip(base + rng.normal(0, 0.065, base.shape), 0, 1).astype(np.float32)
+    Image.fromarray((img * 255).astype(np.uint8)).save(folder / "noisy.png")
+    win = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        win.resize(1000, 700); win.show(); QApplication.processEvents()
+        win.open_folder(str(folder))
+        deadline = time.time() + 15.0
+        while time.time() < deadline and win.model.rowCount() < 1:
+            QApplication.processEvents(); time.sleep(0.02)
+        assert win.model.rowCount() == 1
+        win._select_path(win.model.record(0).path)
+        deadline = time.time() + 15.0
+        while time.time() < deadline and win._preview_count < 1:
+            QApplication.processEvents(); time.sleep(0.02)
+        cnt = win._preview_count
+        win.auto_panel.set_ai_denoise(True, "nafnet")
+        win._run_auto_edit("general", 100.0, False, apply_changes=True,
+                           ai_denoise=True, ai_model="nafnet")
+        deadline = time.time() + 30.0
+        while time.time() < deadline and win._auto_edit_worker is not None:
+            QApplication.processEvents(); time.sleep(0.02)
+        assert win._auto_edit_worker is None
+        nr = win.current_adj["noise_reduction"]
+        assert nr["ai_model"] == "nafnet" and nr["ai_blend"] == 50.0
+        deadline = time.time() + 60.0
+        while time.time() < deadline and win._preview_count <= cnt:
+            QApplication.processEvents(); time.sleep(0.02)
+        assert win._preview_count > cnt
+        summary = win.auto_panel._auto_summary_lbl.text()
+        assert "Applied Edits" in summary and "AI Denoise" in summary and "NAFNet width-32" in summary
+        assert win._after_rgb is not None and float(win._after_rgb.max()) <= 1.0 + 1e-4
+        # Manual Edit tab shows an explanatory AI status row instead of silently
+        # letting the classical NR sliders appear to control the neural output.
+        assert "AI Denoise active: NAFNet width-32" in win.panel._noise_ai_lbl.text()
+        assert not win.panel._noise_ai_lbl.isHidden()
+    finally:
+        win.close(); win.deleteLater(); _flush_deferred_deletes()
+        s.remove("auto_edit_ai_denoise"); s.remove("auto_edit_ai_model"); s.sync()
+
+def test_logging_setup_rebinds_when_log_directory_changes(tmp_path, monkeypatch):
+    """Changing LOCALAPPDATA must rebind the rotating handler (not keep writing to old dir)."""
+    from darkframe import logging_setup
+    dir_a = tmp_path / "log_a"; dir_b = tmp_path / "log_b"
+    monkeypatch.setenv("LOCALAPPDATA", str(dir_a))
+    lg = logging_setup.get_logger("test.rebind")
+    lg.info("first-dir-marker")
+    for h in logging_setup.setup_logging().handlers:
+        h.flush()
+    path_a = logging_setup.log_file_path()
+    assert "first-dir-marker" in path_a.read_text(encoding="utf-8", errors="replace")
+
+    monkeypatch.setenv("LOCALAPPDATA", str(dir_b))
+    lg = logging_setup.get_logger("test.rebind")
+    lg.info("second-dir-marker")
+    for h in logging_setup.setup_logging().handlers:
+        h.flush()
+    path_b = logging_setup.log_file_path()
+    text_b = path_b.read_text(encoding="utf-8", errors="replace")
+    assert "second-dir-marker" in text_b
+    assert path_a != path_b

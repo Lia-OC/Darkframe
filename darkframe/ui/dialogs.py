@@ -1632,7 +1632,12 @@ class AboutDialog(QMessageBox):
                      "offline photography workflows.</p>"
                      "<p>No account, no login and no telemetry. "
                      "RAW decoding via LibRaw (rawpy).</p>"
-                     "<p>Licensed under the GNU GPL v3 or later.</p>")
+                     "<p><b>AI Denoise models:</b> NAFNet width-32 — Megvii Research "
+                     "(MIT License); NIND UNet — Benoit Brummer / UCLouvain "
+                     "(GPL-3.0). Local inference via ONNX Runtime (MIT) with "
+                     "DirectML/CPU fallback.</p>"
+                     "<p>Licensed under the GNU GPL v3 or later. See "
+                     "THIRD_PARTY_NOTICES.md for full credits and licenses.</p>")
         self.setStandardButtons(QMessageBox.Ok)
 
 

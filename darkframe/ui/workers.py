@@ -431,7 +431,8 @@ class SingleAutoEditWorker(QThread):
     def __init__(self, request_gen: int, path: str, adj: dict, meta: dict,
                  mode: str = "auto", strength: float = 100.0,
                  include_straighten: bool = False, include_card_crop: bool = False,
-                 max_side: int = 1400, parent=None):
+                 max_side: int = 1400, parent=None,
+                 ai_denoise: bool = False, ai_model: str = "nafnet"):
         super().__init__(parent)
         self.request_gen = int(request_gen)
         self.path = str(path)
@@ -442,6 +443,8 @@ class SingleAutoEditWorker(QThread):
         self.include_straighten = bool(include_straighten)
         self.include_card_crop = bool(include_card_crop)
         self.max_side = int(max_side)
+        self.ai_denoise = bool(ai_denoise)
+        self.ai_model = str(ai_model or "nafnet")
 
     def run(self):
         prop = None
@@ -486,6 +489,8 @@ class SingleAutoEditWorker(QThread):
                 meta=self.meta,
                 base_adj=adj,
                 include_card_crop=self.include_card_crop,
+                ai_denoise=self.ai_denoise,
+                ai_model=self.ai_model,
             )
         except Exception as e:  # noqa: BLE001
             err = f"{type(e).__name__}: {e}"
@@ -504,7 +509,8 @@ class BatchAutoEditWorker(QThread):
 
     def __init__(self, paths: list[str], catalog_path: str, mode: str = "auto",
                  strength: float = 100.0, include_straighten: bool = False,
-                 include_card_crop: bool = False, parent=None):
+                 include_card_crop: bool = False, parent=None,
+                 ai_denoise: bool = False, ai_model: str = "nafnet"):
         super().__init__(parent)
         self.paths = list(paths)
         self.catalog_path = catalog_path
@@ -512,6 +518,8 @@ class BatchAutoEditWorker(QThread):
         self.strength = float(strength)
         self.include_straighten = bool(include_straighten)
         self.include_card_crop = bool(include_card_crop)
+        self.ai_denoise = bool(ai_denoise)
+        self.ai_model = str(ai_model or "nafnet")
         self._cancel = False
 
     def cancel(self):
@@ -547,6 +555,8 @@ class BatchAutoEditWorker(QThread):
                         meta=img.meta,
                         base_adj=base_adj,
                         include_card_crop=self.include_card_crop,
+                        ai_denoise=self.ai_denoise,
+                        ai_model=self.ai_model,
                     )
                     new_adj = A.normalize(prop.adjustments)
                     # Preserve rating/label/protected from the sidecar first (it is

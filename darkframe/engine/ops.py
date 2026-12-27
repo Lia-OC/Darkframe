@@ -6,10 +6,13 @@ Every function is pure: it does not mutate its input.
 """
 from __future__ import annotations
 
+import logging
 import math
 
 import cv2
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Small numeric helpers
@@ -1783,6 +1786,29 @@ def apply_noise_reduction(img: np.ndarray, nr: dict, ctx: dict) -> np.ndarray:
     astro = float(nr.get("astro", 0.0))
     method = str(nr.get("method", "better"))
     out = img
+    # Optional neural denoise (Auto-Edit NAFNet/NIND).  On success it replaces
+    # luma/chroma/edge classical filtering; on failure we transparently run
+    # the classical path using the luminance/color/edge values stored beside
+    # the AI selection so exports never fail just because a model is missing.
+    ai_model = str(nr.get("ai_model", "") or "").strip().lower()
+    try:
+        ai_blend = float(nr.get("ai_blend", 50.0))
+    except (TypeError, ValueError):
+        ai_blend = 50.0
+    if ai_model in ("nafnet", "nind") and ai_blend > 1e-4:
+        try:
+            from . import neural_denoise
+            neural = neural_denoise.denoise_rgb(out, ai_model, blend=ai_blend / 100.0)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("Neural denoise %s failed: %s", ai_model, exc)
+            neural = None
+        if neural is not None:
+            out = np.ascontiguousarray(neural, dtype=np.float32)
+            # Neural denoise works on full RGB; skip the classical luma/chroma/
+            # edge/astro/moire stages.  Sharpness below still applies normally.
+            luma_amt = color_amt = edge_amt = astro = moire = 0.0
+        else:
+            _LOG.info("Neural denoise %s unavailable; falling back to classical noise reduction", ai_model)
     if luma_amt > 1e-4 or edge_amt > 1e-4:
         base_strength = min(1.0, luma_amt / 100.0)
         strength = min(1.0, max(luma_amt, 0.65 * edge_amt) / 100.0)

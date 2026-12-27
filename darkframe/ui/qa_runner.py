@@ -133,7 +133,26 @@ def run_screenshot_sequence(win, out_dir: str):
         win._set_view_mode("grid")
         win.tabs.setCurrentIndex(0)
         grab("08_grid_final.png")
+        if str(os.environ.get("DARKFRAME_QA_AI", "")).strip().lower() in ("1", "true", "yes", "on"):
+            step_ai_denoise()
+            return
         log("done")
         QTimer.singleShot(200, QApplication.instance().quit)
+
+    def step_ai_denoise():
+        # Optional QC extension (DARKFRAME_QA_AI=1): exercise the bundled neural
+        # Auto-Edit path end-to-end on a real preview (model load + tiled inference).
+        win.tabs.setCurrentWidget(win.auto_panel)
+        win.auto_panel.set_ai_denoise(True, "nafnet")
+        adj = copy.deepcopy(win.current_adj)
+        adj["noise_reduction"]["ai_model"] = "nafnet"
+        adj["noise_reduction"]["ai_blend"] = 50.0
+        adj["noise_reduction"]["luminance"] = 50.0
+        adj["noise_reduction"]["color"] = 20.0
+        base = win._preview_count
+        win._apply_new_adjustments(adj)
+        wait_for(lambda: win._preview_count > base, lambda: (
+            QTimer.singleShot(250, lambda: (grab("09_ai_denoise.png"), log("done"),
+                                            QTimer.singleShot(200, QApplication.instance().quit))), None)[0], 90)
 
     QTimer.singleShot(600, step_grid)

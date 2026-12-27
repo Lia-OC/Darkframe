@@ -3,7 +3,19 @@
 Research date: 2026-12-27. Scope: what open-source denoiser could be added as an
 option inside **Auto-Edit (Smart Enhance)**, what is licence-clean for a
 GPL-3.0-or-later distribution, and how it would fit the existing pipeline.
-This is a research note only; no engine code was changed.
+**Implementation update (2026-12-27):** the recommended option is now
+implemented — Auto-Edit (Smart Enhance) has an **AI Denoise** on/off toggle
+with **NAFNet width-32 (MIT)** and **NIND UNet (GPL-3.0)** as individually
+selectable models. Both ONNX models are bundled under
+`darkframe/assets/models/` (NAFNet uses the verified compact FP16-storage
+repack, 59 MB), inference runs through ONNX Runtime DirectML (CPU fallback)
+with an OpenCV DNN CPU fallback, the blend defaults to 50 % scaled by
+Auto-Edit Strength, and the adjustment tree stores `noise_reduction.ai_model`
+/ `ai_blend` with classical values kept as a fallback. Credits are in the
+About dialog, README, `THIRD_PARTY_NOTICES.md` and
+`darkframe/assets/models/MODELS.md`. The scripted QA driver can exercise the
+bundled model end-to-end with `DARKFRAME_QA_AI=1` (`--screenshot` adds
+`09_ai_denoise.png` and logs the loaded ONNX provider).
 
 ## TL;DR
 

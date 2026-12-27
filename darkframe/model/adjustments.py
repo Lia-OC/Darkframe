@@ -347,6 +347,9 @@ def default_adjustments() -> dict:
         "noise_reduction": {
             "luminance": 0.0, "color": 0.0, "sharpness": 0.0,
             "method": "better", "edge": 0.0, "astro": 0.0, "moire": 0.0,
+            # Optional neural denoise override (Auto-Edit): model id "" | "nafnet" | "nind"
+            # and blend percentage with the original pixels (50 = balanced default).
+            "ai_model": "", "ai_blend": 50.0,
         },
         "lens": {
             "auto_distortion": "off", "distortion": 0.0,
@@ -702,7 +705,10 @@ def normalize(adj: dict | None) -> dict:
         ("brightness", "contrast", "highlight", "shadow", "dlighting_hs", "saturation")})
     _clamp_tree(d.get("color_booster"), {"amount": (0.0, 100.0)})
     _clamp_tree(d.get("noise_reduction"), {k: (0.0, 100.0) for k in
-        ("luminance", "color", "sharpness", "edge", "astro", "moire")})
+        ("luminance", "color", "sharpness", "edge", "astro", "moire", "ai_blend")})
+    if isinstance(d.get("noise_reduction"), dict):
+        _ai = str(d["noise_reduction"].get("ai_model", "") or "").strip().lower()
+        d["noise_reduction"]["ai_model"] = _ai if _ai in ("", "nafnet", "nind") else ""
     _clamp_tree(d.get("lens"), {k: (-100.0, 100.0) for k in
         ("distortion", "lateral_ca", "axial_ca", "vignette", "pf_flare", "diffraction")})
     _clamp_tree(d.get("sharpness"), {"amount": (0.0, 100.0), "radius": (0.1, 10.0),
@@ -985,6 +991,14 @@ def describe_diff(prev: dict | None, cur: dict | None) -> str:
     if sec == "sharpness":
         return f"Sharpness {float(vb.get('amount', 0.0)):.0f}"
     if sec == "noise_reduction":
+        if vb.get("ai_model") != va.get("ai_model"):
+            _ai = str(vb.get("ai_model", "") or "")
+            if _ai == "nafnet":
+                return "AI Denoise: NAFNet width-32"
+            if _ai == "nind":
+                return "AI Denoise: NIND UNet"
+            if va.get("ai_model"):
+                return "AI Denoise Off"
         if vb.get("luminance") != va.get("luminance"):
             return f"Luminance NR {float(vb.get('luminance', 0.0)):.0f}"
         if vb.get("color") != va.get("color"):

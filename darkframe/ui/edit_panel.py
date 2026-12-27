@@ -986,6 +986,11 @@ class EditPanel(QScrollArea):
         self._slider(sec, "Edge NR", ("noise_reduction", "edge"), 0, 100)
         self._slider(sec, "Astro NR", ("noise_reduction", "astro"), 0, 100)
         self._slider(sec, "Color Moiré", ("noise_reduction", "moire"), 0, 100)
+        self._noise_ai_lbl = QLabel("")
+        self._noise_ai_lbl.setObjectName("dimLabel")
+        self._noise_ai_lbl.setWordWrap(True)
+        self._noise_ai_lbl.setVisible(False)
+        sec.add_row(self._noise_ai_lbl)
 
     # 13. Portrait -------------------------------------------------------
     def _build_portrait(self):
@@ -1415,6 +1420,23 @@ class EditPanel(QScrollArea):
         self._dust_status.setText(os.path.basename(ref) if ref else "No reference image")
 
     def _sync_special(self):
+        # AI denoise status (controlled from the Auto-Edit tab; classical rows
+        # stay as fallback values so a missing model/runtime still denoises).
+        _ai_lbl = getattr(self, "_noise_ai_lbl", None)
+        if _ai_lbl is not None:
+            _ai = str(self._get(("noise_reduction", "ai_model")) or "")
+            if _ai in ("nafnet", "nind"):
+                _blend = self._safe_num(self._get(("noise_reduction", "ai_blend")), 50.0)
+                _name = "NAFNet width-32" if _ai == "nafnet" else "NIND UNet"
+                _ai_lbl.setText(
+                    f"AI Denoise active: {_name} ({_blend:.0f}% blend, set in Auto-Edit). "
+                    "The neural output replaces the classical NR sliders above; their values "
+                    "remain as an automatic fallback."
+                )
+                _ai_lbl.setVisible(True)
+            else:
+                _ai_lbl.setText("")
+                _ai_lbl.setVisible(False)
         # white balance temp slider
         self._wb_temp.setEnabled(self._get(("white_balance", "mode")) == "color_temperature")
         # picture control monochrome profiles (standard + deep_tone + flat monochrome)

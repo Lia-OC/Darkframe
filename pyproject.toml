@@ -22,6 +22,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pefile>=2023"]
+# Optional local neural denoise runtime; frozen Windows builds bundle DirectML.
+ai = [
+    "onnxruntime-directml>=1.24; sys_platform == 'win32'",
+    "onnxruntime>=1.24; sys_platform != 'win32'",
+]
 
 [project.gui-scripts]
 darkframe = "darkframe.app:main"
@@ -30,7 +35,7 @@ darkframe = "darkframe.app:main"
 include = ["darkframe*"]
 
 [tool.setuptools.package-data]
-darkframe = ["assets/*.png", "assets/*.ico"]
+darkframe = ["assets/*.png", "assets/*.ico", "assets/models/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
