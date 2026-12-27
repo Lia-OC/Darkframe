@@ -5,6 +5,12 @@ priority order. Each entry notes why it is deferred.
 
 ## 1. Neural / learned denoising for very high ISO (e.g. SCUNet, Restormer, NAFNet)
 
+- **Status (2026-12-27)**: research + local benchmarks complete in
+  [`neural-denoising.md`](neural-denoising.md). Recommended first step:
+  NAFNet-SIDD-width32 (MIT) ONNX via ONNX Runtime DirectML behind an
+  opt-in Auto-Edit denoise mode, 50 % blend, classical fallback. Measured
+  on the RTX 3070 Laptop: 0.87 s for a 1600-px preview, 10.95 s for 24 MP.
+  Not implemented yet.
 - **Why interesting**: BM3D-class classical methods top out around PSNR 31–33
   dB on synthetic σ=25; small learned models can exceed 34–35 dB and preserve
   texture better. Several compact models (≈1–5 M parameters) can run in ONNX
