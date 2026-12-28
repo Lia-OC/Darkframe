@@ -81,8 +81,10 @@ class AutoEditPanel(QScrollArea):
         sec.add_row(mode_row)
 
         self._auto_strength = SliderRow(
-            "Strength", 0.0, 100.0, 100.0, step=1.0, decimals=0, suffix="%", default=100.0,
-            tip="Overall strength of the proposed automatic edits"
+            "Strength", 0.0, 100.0, AE.DEFAULT_STRENGTH, step=1.0, decimals=0, suffix="%",
+            default=AE.DEFAULT_STRENGTH,
+            tip="Overall strength of the proposed automatic edits.\n"
+                "Default 60% keeps results natural; raise toward 100% for a bolder look."
         )
         sec.add_row(self._auto_strength)
 

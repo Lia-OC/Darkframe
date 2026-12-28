@@ -1545,6 +1545,104 @@ def test_auto_edit_low_light_is_restrained():
     assert all("Active D-Lighting" not in c for c in prop.changes_summary)
 
 
+def test_auto_edit_default_strength_and_anti_blowout_guards():
+    """Auto-Edit must default to a gentle strength and protect existing exposure.
+
+    Regression for over-bright Auto-Edit: balanced frames should not be lifted,
+    dark frames with bright areas should not receive positive EV, white-point
+    levels must not force a brightening stretch, and ADL must not be stacked.
+    """
+    import cv2
+    from darkframe.engine import auto_edit as AE, pipeline
+    from darkframe.engine.icc import srgb_to_linear
+    from darkframe.engine.rawio import ImageData
+
+    assert AE.DEFAULT_STRENGTH == 60.0
+    h, w = 320, 480
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    def develop_display(rgb):
+        lin = np.clip(srgb_to_linear(np.clip(rgb, 0.0, 1.0)), 0.0, 50.0).astype(np.float32)
+        return ImageData(rgb=lin, meta={}, is_raw=False)
+
+    def luma_stats(rgb):
+        l = rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722
+        return float(l.mean()), float(np.percentile(l, 95)), float((rgb.max(axis=2) >= 0.985).mean())
+
+    # 1. Default/non-numeric strength falls back to 60% and scales proposals down.
+    rng = np.random.default_rng(4)
+    card_img = np.full((300, 420, 3), [0.30, 0.26, 0.21], np.float32)
+    card_img[30:270, 90:330] = [0.72, 0.64, 0.46]
+    card_img[90:240:24, 110:310] = [0.08, 0.08, 0.08]
+    card_img = cv2.GaussianBlur(card_img, (5, 5), 0.8)
+    p_default = AE.propose_edits(card_img, mode="card_document")
+    p_full = AE.propose_edits(card_img, mode="card_document", strength=100.0)
+    assert p_default.strength == AE.DEFAULT_STRENGTH == 60.0
+    assert AE.propose_edits(card_img, mode="card_document", strength="bogus").strength == AE.DEFAULT_STRENGTH
+    assert 0.0 < p_default.adjustments["picture_control"]["clarity"] < p_full.adjustments["picture_control"]["clarity"]
+
+    # 2. A balanced scene keeps its exposure and white point (no forced brightening).
+    lum = 0.20 + 0.38 * (xx / w) + 0.06 * np.sin(xx / 40.0) * np.cos(yy / 50.0)
+    balanced = np.stack([lum * 1.03, lum, lum * 0.93], -1).astype(np.float32)
+    balanced += cv2.GaussianBlur(rng.normal(0, 0.015, balanced.shape).astype(np.float32), (0, 0), 1.0)
+    balanced = np.clip(balanced, 0.0, 1.0)
+    prop_b = AE.propose_edits(balanced, mode="general", strength=100.0)
+    aj_b = prop_b.adjustments
+    assert aj_b["exposure"]["ev"] == 0.0
+    assert aj_b["active_dlighting"] == "off"
+    assert aj_b["levels_curves"]["in_white"] >= 252.0
+    base_b = pipeline.develop(develop_display(balanced), None)
+    out_b = pipeline.develop(develop_display(balanced), aj_b)
+    m0, p95_0, clip_0 = luma_stats(base_b)
+    m1, p95_1, clip_1 = luma_stats(out_b)
+    assert m1 <= m0 + 0.02 and p95_1 <= p95_0 + 0.02 and clip_1 <= clip_0 + 0.002
+
+    # 3. Dark frame with a bright band: old code lifted EV and clipped; now no lift,
+    #    no ADL, Highlight Protection handles the bright area instead.
+    brightband = np.full((h, w, 3), 0.18, np.float32)
+    brightband[:40] = [0.86, 0.88, 0.92]
+    brightband[40:80] = [0.55, 0.58, 0.62]
+    brightband = cv2.GaussianBlur(brightband, (0, 0), 1.0)
+    prop_h = AE.propose_edits(brightband, mode="general", strength=100.0)
+    aj_h = prop_h.adjustments
+    assert aj_h["exposure"]["ev"] <= 0.05
+    assert aj_h["active_dlighting"] == "off"
+    assert aj_h["light_color"]["highlight"] >= 4.0
+    assert aj_h["levels_curves"]["in_white"] >= 252.0
+    base_h = pipeline.develop(develop_display(brightband), None)
+    out_h = pipeline.develop(develop_display(brightband), aj_h)
+    m0, p95_0, clip_0 = luma_stats(base_h)
+    m1, p95_1, clip_1 = luma_stats(out_h)
+    assert m1 <= m0 + 0.03 and clip_1 <= clip_0 + 0.002
+
+    # 4. Dark hardware-like frame with p95 ~0.80 gets only a token/zero EV lift.
+    img80 = np.full((h, w, 3), 0.19, np.float32)
+    img80[:50] = 0.80
+    img80 = cv2.GaussianBlur(img80, (0, 0), 1.0)
+    prop_80 = AE.propose_edits(img80, mode="general", strength=100.0)
+    assert prop_80.adjustments["exposure"]["ev"] <= 0.06
+    assert prop_80.adjustments["active_dlighting"] == "off"
+
+    # 5. High-key card: no ADL/white-point blowout; brightness and highlights stay put.
+    card_hi = np.full((h, w, 3), 0.93, np.float32)
+    card_hi[70:290, 140:380] = [0.62, 0.52, 0.38]
+    card_u8 = np.clip(card_hi * 255.0, 0, 255).astype(np.uint8)
+    for y in range(120, 260, 22):
+        cv2.putText(card_u8, "HP 110 ATTACK", (155, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48, (13, 13, 13), 1)
+    card_hi = cv2.GaussianBlur(card_u8.astype(np.float32) / 255.0, (0, 0), 0.6)
+    prop_c = AE.propose_edits(card_hi, mode="card_document", strength=100.0)
+    aj_c = prop_c.adjustments
+    assert aj_c["active_dlighting"] == "off"
+    assert aj_c["levels_curves"]["in_white"] >= 250.0
+    assert aj_c["picture_control"]["contrast"] <= 8.0
+    base_c = pipeline.develop(develop_display(card_hi), None)
+    out_c = pipeline.develop(develop_display(card_hi), aj_c)
+    m0, p95_0, clip_0 = luma_stats(base_c)
+    m1, p95_1, clip_1 = luma_stats(out_c)
+    assert m1 <= m0 + 0.02 and p95_1 <= p95_0 + 0.02 and clip_1 <= clip_0 + 0.002
+
+
 @_needs_nef
 def test_rawio_detects_nikon_nef_compression_and_he_message(tmp_path, monkeypatch):
     """Nikon MakerNote tag 0x0051 maps HE/HE*/lossless; missing ticoraw is explained."""

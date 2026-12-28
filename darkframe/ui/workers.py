@@ -429,7 +429,7 @@ class SingleAutoEditWorker(QThread):
     ready = Signal(int, str, object, str)  # request_gen, path, proposal or None, error
 
     def __init__(self, request_gen: int, path: str, adj: dict, meta: dict,
-                 mode: str = "auto", strength: float = 100.0,
+                 mode: str = "auto", strength: float = AE.DEFAULT_STRENGTH,
                  include_straighten: bool = False, include_card_crop: bool = False,
                  max_side: int = 1400, parent=None,
                  ai_denoise: bool = False, ai_model: str = "nafnet"):
@@ -508,7 +508,7 @@ class BatchAutoEditWorker(QThread):
     doneOk = Signal(int, list)             # ok_count, errors
 
     def __init__(self, paths: list[str], catalog_path: str, mode: str = "auto",
-                 strength: float = 100.0, include_straighten: bool = False,
+                 strength: float = AE.DEFAULT_STRENGTH, include_straighten: bool = False,
                  include_card_crop: bool = False, parent=None,
                  ai_denoise: bool = False, ai_model: str = "nafnet"):
         super().__init__(parent)

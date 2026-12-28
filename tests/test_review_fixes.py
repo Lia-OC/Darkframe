@@ -176,7 +176,7 @@ def test_adjustments_clamp_autoedit_preserve_and_robustness():
     assert prop.adjustments["enabled"]["lens"] is False
     # Non-numeric strength must fall back, not raise.
     prop2 = AE.propose_edits(rgb, "general", "abc")
-    assert 0.0 <= prop2.strength <= 100.0
+    assert prop2.strength == AE.DEFAULT_STRENGTH == 60.0
     # 2-D grayscale analysis must not raise.
     AE.analyze_image(np.full((32, 32), 128, np.uint8), {})
     # natural skin softening is no longer a silent no-op

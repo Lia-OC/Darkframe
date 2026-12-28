@@ -772,6 +772,9 @@ def test_auto_edit_ai_denoise_controls_persistence_and_about_credits(qapp, tmp_p
         assert ap._auto_ai_nind.text() == "NIND UNet"
         assert ap.ai_denoise_enabled() is False
         assert ap.ai_model() == "nafnet"
+        # Auto-Edit Strength defaults to a natural 60%, not 100%.
+        assert ap._auto_strength.value() == pytest.approx(60.0)
+        assert ap._auto_strength._default == pytest.approx(60.0)
         # User toggles on and selects a different model -> persisted immediately.
         ap._auto_ai_chk.setChecked(True)
         QApplication.processEvents()

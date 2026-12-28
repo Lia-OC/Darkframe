@@ -29,6 +29,10 @@ AUTO_MODES: list[tuple[str, str]] = [
 
 MODE_LABELS: dict[str, str] = dict(AUTO_MODES)
 
+#: Default Auto-Edit strength: a natural starting point that leaves headroom for
+#: a stronger look. 100% applies the full recipe; most photos look best at 60%.
+DEFAULT_STRENGTH: float = 60.0
+
 
 @dataclass
 class ImageAnalysis:
@@ -850,7 +854,7 @@ def _map_card_crop_through_warp(rgb: np.ndarray, card_crop, geom: dict,
             round(max(0.05, nx1 - nx0), 4), round(max(0.05, ny1 - ny0), 4))
 
 
-def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
+def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT_STRENGTH,
                   include_straighten: bool = False, meta: dict | None = None,
                   base_adj: dict | None = None,
                   include_card_crop: bool = False,
@@ -868,9 +872,9 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
     try:
         strength_f = float(strength)
     except (TypeError, ValueError):
-        strength_f = 100.0
+        strength_f = DEFAULT_STRENGTH
     if not math.isfinite(strength_f):
-        strength_f = 100.0
+        strength_f = DEFAULT_STRENGTH
     s = float(np.clip(strength_f, 0.0, 100.0)) / 100.0
 
     # Start clean from defaults while preserving user's framing/retouch/lens settings
@@ -930,42 +934,60 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
         findings.append(f"Subtle tilt detected ({info.tilt_deg:+.1f}°)")
 
     # ---- 1. Exposure compensation ----
+    # Auto-Edit protects the photographer's exposure rather than normalizing every
+    # frame to a bright mid-grey. Targets sit slightly below the old values, the
+    # log2 gain is gentler and a deadband leaves already-balanced frames alone.
     target_mid = {
-        "card_document": 0.55,
-        "portrait": 0.47,
-        "landscape": 0.44,
-        "outdoor_urban": 0.45,
-        # Low-light shots are intentionally dark: a 0.40 target with a +1.3 EV
-        # lift plus Active D-Lighting/shadow lift turned night scenes grey and noisy.
-        "low_light": 0.28,
-        "macro_product": 0.45,
-        "general": 0.44,
+        "card_document": 0.51,
+        "portrait": 0.42,
+        "landscape": 0.40,
+        "outdoor_urban": 0.40,
+        # Low-light shots are intentionally dark: keep the night mood, lift gently.
+        "low_light": 0.26,
+        "macro_product": 0.40,
+        "general": 0.40,
     }[used_mode]
     cur_mid = max(0.06, info.median_luma * 0.65 + info.mean_luma * 0.35)
-    raw_ev = 0.0 if flat_image else math.log2(target_mid / cur_mid) * 0.55
-    # Protect highlights from clipping when pushing exposure up
+    ev_gain = {
+        "card_document": 0.32,
+        "portrait": 0.38,
+        "landscape": 0.36,
+        "outdoor_urban": 0.36,
+        "low_light": 0.48,
+        "macro_product": 0.34,
+        "general": 0.36,
+    }[used_mode]
+    raw_ev = 0.0 if flat_image else math.log2(target_mid / cur_mid) * ev_gain
     if raw_ev > 0:
-        max_safe_ev = max(0.0, (0.94 - info.p95) * 3.0) if info.clip_hi < 0.04 else 0.15
-        # If the source already has specular highlights near clipping, an EV lift
-        # spends the headroom on more clipped whites without lifting midtones much.
-        if info.clip_hi >= 0.010:
-            max_safe_ev = min(max_safe_ev, 0.05)
-        if info.clip_hi >= 0.015:
+        # Highlight-aware headroom: positive EV is capped by where the image's
+        # bright tones already sit. Previously only clipping was checked, so a
+        # frame with p95 ~0.85 could receive +0.3 EV and gain several % of newly
+        # clipped whites; it now gets only a token lift.
+        max_safe_ev = max(0.0, (0.82 - info.p95) * 1.4)
+        if info.p99 >= 0.92:
             max_safe_ev = 0.0
+        elif info.p99 >= 0.86:
+            max_safe_ev = min(max_safe_ev, max(0.0, (0.985 - info.p99) * 6.0))
+        if info.clip_hi >= 0.020:
+            max_safe_ev = 0.0
+        elif info.clip_hi >= 0.010:
+            max_safe_ev = min(max_safe_ev, 0.04)
+        elif info.clip_hi >= 0.004:
+            max_safe_ev = min(max_safe_ev, 0.10)
         # Per-mode headroom: keep dark scenes atmospheric instead of turning night
         # into day, and keep hardware/detail shots from washing out.
         mode_lift = {
             "low_light": 0.38 + 0.12 * float(np.clip((info.mean_luma - 0.05) / 0.05, 0.0, 1.0)),
-            "portrait": 0.65,
-            "landscape": 0.62,
-            "outdoor_urban": 0.62,
-            "macro_product": 0.60,
-            "general": 0.72,
-            "card_document": 0.85,
+            "portrait": 0.50,
+            "landscape": 0.45,
+            "outdoor_urban": 0.45,
+            "macro_product": 0.35,
+            "general": 0.45,
+            "card_document": 0.30,
         }[used_mode]
-        raw_ev = min(raw_ev, max_safe_ev, mode_lift, 1.0)
+        raw_ev = min(raw_ev, max_safe_ev, mode_lift, 0.75)
     else:
-        raw_ev = max(raw_ev, -0.90)
+        raw_ev = max(raw_ev, -0.75)
         # Hardware is about accurate rendition: don't darken a motherboard/PC shot
         # as a whole just because some specular highlights clip — Highlight
         # Protection below handles those without changing component colours.
@@ -976,8 +998,9 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
         if used_mode != "low_light" and info.p95 > 0.85 and info.clip_hi < 0.01:
             raw_ev = 0.0
         if used_mode == "card_document" and info.median_luma > 0.75:
-            raw_ev = max(raw_ev, -0.15)
-    if abs(raw_ev) < 0.07:
+            raw_ev = max(raw_ev, -0.12)
+    # Deadband: avoid visibly moving exposure for frames already in a natural range.
+    if abs(raw_ev) < 0.09:
         raw_ev = 0.0
     ev = round(_scale_val(raw_ev, s), 2)
     if abs(ev) >= 0.05:
@@ -1026,71 +1049,64 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
             parts.append(f"Tint {tn:+.0f}")
         changes.append("White Balance " + ", ".join(parts))
 
-    # ---- 3. Levels (black/white point stretch for flat histograms & text contrast) ----
-    if ((not flat_image) and used_mode != "low_light" and abs(ev) < 0.15
+    # ---- 3. Levels (black/white point cleanup for flat histograms & text contrast) ----
+    # White-point handling used to force in_white <= 238-240, which brightened every
+    # normal image by ~6-7% and pushed highlights toward clipping. It is now a
+    # near-no-op (at most ~1% stretch, only for genuinely low-white images without
+    # existing clipping); black-point cleanup remains for hazy/lifted blacks.
+    if ((not flat_image) and used_mode != "low_light" and abs(ev) < 0.09
             and (info.dynamic_span < 0.88 or used_mode == "card_document")
             and (info.p01 < 0.30 or used_mode == "card_document")):
         # Bright/high-key scenes (snow/fog/white studio) often have p01 >> 0.3;
         # black-point stretching there just crushes whites/greys, so skip it.
-        in_b = max(0.0, min(16.0, (info.p01 - 0.015) * 255.0 * 0.60))
-        in_w = min(255.0, max(238.0, (info.p99 + 0.015) * 255.0))
         if used_mode == "card_document":
-            in_b = max(0.0, min(18.0, (info.p01 - 0.01) * 255.0 * 0.80))
-            in_w = min(255.0, max(240.0, (info.p99 + 0.01) * 255.0))
+            in_b = max(0.0, min(14.0, (info.p01 - 0.01) * 255.0 * 0.70))
         elif used_mode == "portrait":
-            in_b = max(0.0, min(10.0, (info.p01 - 0.015) * 255.0 * 0.35))
-            in_w = min(255.0, max(240.0, (info.p99 + 0.015) * 255.0))
+            in_b = max(0.0, min(8.0, (info.p01 - 0.015) * 255.0 * 0.30))
         elif used_mode == "macro_product":
             # Hardware/PCB shots often have legitimate deep blacks; heavy black
             # point stretch crushes dark components and shifts their colour.
-            in_b = max(0.0, min(8.0, (info.p01 - 0.015) * 255.0 * 0.35))
-            in_w = min(255.0, max(245.0, (info.p99 + 0.015) * 255.0))
+            in_b = max(0.0, min(5.0, (info.p01 - 0.015) * 255.0 * 0.25))
+        else:
+            in_b = max(0.0, min(12.0, (info.p01 - 0.015) * 255.0 * 0.45))
+        if info.p99 >= 0.94 or info.clip_hi > 0.005:
+            in_w = 255.0
+        else:
+            in_w = min(255.0, max(252.0, (info.p99 + 0.02) * 255.0))
         b_scaled = round(_scale_val(in_b, s, 0.0), 1)
         w_scaled = round(_scale_val(in_w, s, 255.0), 1)
-        if b_scaled >= 3.0 or w_scaled <= 251.0:
+        if b_scaled >= 3.0 or w_scaled < 254.0:
             adj["levels_curves"]["in_black"] = b_scaled
             adj["levels_curves"]["in_white"] = max(b_scaled + 20.0, w_scaled)
             changes.append(f"Levels {int(round(b_scaled))}–{int(round(adj['levels_curves']['in_white']))}")
 
     # ---- 4. Dynamic Range / Glare / Shadow-Highlight Recovery ----
-    if (not flat_image) and (info.backlit_score > 0.35
-            or (used_mode in ("landscape", "outdoor_urban", "low_light") and info.p05 < 0.12)):
-        adl_lvl = "normal" if s >= 0.65 else ("low" if s >= 0.25 else "off")
-        if used_mode == "low_light":
-            # Never stack ADL on top of a low-light EV lift: that double-opens
-            # shadows, flattens night contrast and multiplies shadow noise.
-            if abs(ev) >= 0.12 or info.clip_lo >= 0.06 or info.p05 >= 0.06:
-                adl_lvl = "off"
-            elif adl_lvl == "normal":
-                adl_lvl = "low"
-        elif ev > 0.18 and adl_lvl == "normal":
-            # Exposure is already opening the image; use gentle ADL only.
-            adl_lvl = "low"
-        if adl_lvl != "off":
-            adj["active_dlighting"] = adl_lvl
-            changes.append(f"Active D-Lighting: {adl_lvl.title()}")
-    elif (not flat_image) and used_mode == "card_document" and info.clip_hi > 0.025 and s >= 0.4:
-        adj["active_dlighting"] = "low"
-        changes.append("Active D-Lighting: Low (glare control)")
-
+    # Auto-Edit intentionally does not use Active D-Lighting: its guided-filter
+    # shadow expansion lifts midtones across the whole frame and, stacked with
+    # positive EV and shadow lift, made Auto-Edit look over-bright. Targeted
+    # Highlight Protection + Shadow Lift below recover dynamic range without
+    # changing the overall exposure.
     hl_prot = 0.0
     sh_prot = 0.0
-    if info.clip_hi > 0.02 or info.p95 > 0.88:
-        hl_prot = min(46.0, 14.0 + info.clip_hi * 240.0 + max(0.0, info.p95 - 0.86) * 140.0)
+    if info.clip_hi > 0.012 or info.p95 > 0.84:
+        hl_prot = min(48.0, 8.0 + info.clip_hi * 200.0 + max(0.0, info.p95 - 0.82) * 110.0)
         if used_mode == "card_document":
-            hl_prot = min(55.0, hl_prot + 10.0)
-    if info.p05 < 0.10 or (used_mode in ("portrait", "low_light", "card_document") and info.p25 < 0.26):
-        sh_prot = min(42.0, (0.28 - min(0.28, info.p25)) * 125.0)
+            hl_prot = min(52.0, hl_prot + 6.0)
+    if info.p05 < 0.09 or (used_mode in ("portrait", "low_light", "card_document") and info.p25 < 0.26):
+        sh_prot = min(30.0, (0.24 - min(0.24, info.p25)) * 115.0)
         if used_mode == "card_document":
-            sh_prot = min(30.0, sh_prot)  # keep black text ink crisp!
+            sh_prot = min(16.0, sh_prot)  # keep black text ink crisp!
         elif used_mode == "low_light":
             sh_prot = min(sh_prot, 10.0)  # moody night: only a whisper of fill
         elif used_mode == "macro_product":
             # Dark PCB/case hardware: keep blacks black and colours clean.
             sh_prot = min(sh_prot * 0.45, 8.0)
+        # A bright frame (e.g. white-backed card) doesn't need its darks opened.
+        if info.median_luma > 0.62:
+            sh_prot = 0.0
     # An EV lift already opens shadows; don't double-lift and wash the image out.
-    if ev > 0.18:
-        sh_prot *= 0.35
+    if ev > 0.10:
+        sh_prot *= 0.25
     # True-black/dark hardware shots: a large global shadow lift washes out colour
     # and turns black backgrounds grey; keep only a gentle lift there.
     if info.clip_lo > 0.08:
@@ -1127,8 +1143,8 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
     if used_mode == "card_document":
         # Card/text recipe: enough clarity/USM for legibility without 3–6x noise
         # amplification, halos or paper-white clipping (measured on card corpus).
-        contrast = 12.0 if info.dynamic_span < 0.82 else 7.0
-        clarity = (13.0 + 11.0 * softness) * noise_damp
+        contrast = 10.0 if info.dynamic_span < 0.82 else 6.0
+        clarity = (12.0 + 10.0 * softness) * noise_damp
         pc_sharp = (1.8 + 1.8 * softness) * noise_damp
         pc_mid_sharp = 0.0
         if info.mean_sat < 0.10:
@@ -1149,8 +1165,8 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
             adj["portrait"]["skin_softening"] = "weak"
             changes.append("Skin Softening: Low")
     elif used_mode == "landscape":
-        contrast = 10.0 if info.dynamic_span < 0.86 else 5.0
-        clarity = (12.0 + 8.0 * softness) * noise_damp
+        contrast = 8.0 if info.dynamic_span < 0.86 else 4.5
+        clarity = (10.0 + 7.0 * softness) * noise_damp
         pc_sharp = (1.8 + 1.6 * softness) * noise_damp
         pc_mid_sharp = 1.0 * noise_damp
         # Color Booster already adds saturation; keep PC saturation small so the
@@ -1165,8 +1181,8 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
         # City / travel / outdoor architecture: crisp structure without pushing
         # brick, glass, sculpture or sky tint saturation; keep highlight detail
         # in bright overcast/hazy skies and open shade in streets.
-        contrast = 8.0 if info.dynamic_span < 0.86 else 4.0
-        clarity = (10.0 + 7.0 * softness) * noise_damp
+        contrast = 6.5 if info.dynamic_span < 0.86 else 3.5
+        clarity = (9.0 + 6.0 * softness) * noise_damp
         pc_sharp = (1.6 + 1.4 * softness) * noise_damp
         pc_mid_sharp = 0.8 * noise_damp
         sat = max(0.0, min(3.0, (0.30 - info.mean_sat) * 16.0))
@@ -1195,8 +1211,8 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
             pc_mid_sharp = 0.8 * noise_damp
             sat = max(0.0, min(5.0, (0.30 - info.mean_sat) * 20.0))
     else:  # general
-        contrast = 8.0 if info.dynamic_span < 0.82 else 3.5
-        clarity = (9.0 + 7.0 * softness) * noise_damp
+        contrast = 6.5 if info.dynamic_span < 0.82 else 3.5
+        clarity = (8.0 + 6.0 * softness) * noise_damp
         pc_sharp = (1.2 + 1.4 * softness) * noise_damp
         pc_mid_sharp = 0.7 * noise_damp
         # Gentle colour lift only for genuinely muted frames. The old +18 boost
@@ -1209,6 +1225,12 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = 100.0,
         sat = 0.0
     if flat_image:
         contrast = clarity = sat = pc_sharp = pc_mid_sharp = 0.0
+    # High-key / near-clipped scenes: ease contrast and clarity pushes so bright
+    # areas don't clip further (the old fixed recipe clipped highlights even
+    # before exposure was considered).
+    hl_guard = float(np.clip(1.0 - max(0.0, info.p95 - 0.82) * 3.5, 0.35, 1.0))
+    contrast *= hl_guard
+    clarity *= (0.80 + 0.20 * hl_guard)
     pc["contrast"] = round(_scale_val(contrast, s), 1)
     pc["clarity"] = round(_scale_val(clarity, s), 1)
     pc["saturation"] = round(_scale_val(sat, s), 1)

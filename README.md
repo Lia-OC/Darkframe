@@ -18,7 +18,7 @@ darkframe/                 the application (Python 3.11, PySide6, rawpy/LibRaw)
   ui/                   main window, thumbnail grid, viewer, edit palette, dialogs
 docs/                   architecture, algorithms, research and QA notes
 tools/                  benchmark, parity-check, calibration and Windows build scripts
-tests/                  280 tests with qa/sample_images (engine, colour/ICC, improvements incl. optional torch/torch-CPU parity, no-network guard, review regressions, extended ops/IO/model/UI coverage, UI workflows); pure unit tests run without samples
+tests/                  281 tests with qa/sample_images (engine, colour/ICC, improvements incl. optional torch/torch-CPU parity, no-network guard, review regressions, extended ops/IO/model/UI coverage, UI workflows); pure unit tests run without samples
 qa/                     QA screenshots + sample images used by tests
 ```
 
@@ -127,9 +127,11 @@ is sent off the machine. See
 [`docs/research/gpu-acceleration.md`](docs/research/gpu-acceleration.md) and
 [`docs/research/rd-pass-6.md`](docs/research/rd-pass-6.md).
 
-**Default original view & Auto-Edit tab** — opening or previewing an image with no saved adjustments never applies edits: RAW files show the selected file's own embedded camera preview (full-resolution 1:1 on zoom), and raster files display unchanged. Previously saved non-default sidecar edits are still loaded and rendered as before. The develop pipeline and adjustments run only after you change a control manually. All automatic-editing tools live in the dedicated **Auto-Edit** right-dock tab under the **Auto-Edit (Smart Enhance)** section (Scene Mode, Strength, **AI Denoise on/off + NAFNet width-32 / NIND UNet model selector**, auto-straighten/crop, Analyze, Auto-Edit, Batch Auto-Edit) and nothing runs automatically on load or preview.
+**Default original view & Auto-Edit tab** — opening or previewing an image with no saved adjustments never applies edits: RAW files show the selected file's own embedded camera preview (full-resolution 1:1 on zoom), and raster files display unchanged. Previously saved non-default sidecar edits are still loaded and rendered as before. The develop pipeline and adjustments run only after you change a control manually. All automatic-editing tools live in the dedicated **Auto-Edit** right-dock tab under the **Auto-Edit (Smart Enhance)** section (Scene Mode, Strength, **AI Denoise on/off + NAFNet width-32 / NIND UNet model selector**, auto-straighten/crop, Analyze, Auto-Edit, Batch Auto-Edit) and nothing runs automatically on load or preview. **Strength defaults to 60%** for a natural starting point (double-click resets to 60%; 100% applies the full recipe).
 
 **AI Denoise (Auto-Edit)** — an optional **AI Denoise** checkbox in **Auto-Edit (Smart Enhance)** with two individually selectable local neural models: **NAFNet width-32 (MIT)** and **NIND UNet (GPL-3.0)** (both credited in **About** and `THIRD_PARTY_NOTICES.md`). When enabled and Auto-Edit detects noise, it proposes `noise_reduction.ai_model` with a 50 % blend of model output and original pixels (scaled by the Auto-Edit Strength slider); the classical luminance/colour/edge values are retained as an automatic fallback if the model or runtime is unavailable. Inference is fully offline — bundled ONNX models run through ONNX Runtime with DirectML on Windows (CUDA if present, CPU fallback) or OpenCV DNN CPU; no downloads or network calls. Selection persists in settings, works with Batch Auto-Edit, and is stored non-destructively in the XMP sidecar. Benchmarks and model/credit details: [`docs/research/neural-denoising.md`](docs/research/neural-denoising.md), `darkframe/assets/models/MODELS.md`.
+
+**Auto-Edit exposure protection** — Auto-Edit preserves a well-balanced exposure instead of pushing every frame to a bright mid-grey. It uses a deadband plus a highlight-headroom cap on positive EV (derived from p95/p99 and clipped-highlight fraction), keeps low-light/night scenes dark, does **not** stack Active D-Lighting, applies only gentle black-point cleanup (never a forced white-point stretch), and softens contrast/clarity on high-key frames with Highlight Protection. This prevents the over-bright/blown-out look seen with the earlier recipe while retaining the scene-aware WB, clarity, text USM, NR and geometry fixes — see [`docs/research/rd-pass-13.md`](docs/research/rd-pass-13.md).
 
 **Auto-Edit scene intelligence (manual, in the Auto-Edit tab)** — analyzes the rendered image for exposure,
 white balance cast, noise/sharpness, skin coherence, sky/foliage, card/document
@@ -215,7 +217,7 @@ cargo install --locked ticoraw-cli
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe -m pytest -q
-# 280 tests with sample corpus; pure unit tests run without samples (GPU parity tests run when a GPU backend is available)
+# 281 tests with sample corpus; pure unit tests run without samples (GPU parity tests run when a GPU backend is available)
 ```
 
 ## ## Keyboard shortcuts
