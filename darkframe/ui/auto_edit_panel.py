@@ -25,6 +25,7 @@ class AutoEditPanel(QScrollArea):
     autoEditAnalyzeRequested = Signal(str, float, bool)
     autoEditApplyRequested = Signal(str, float, bool)
     autoEditBatchRequested = Signal(str, float, bool, bool)
+    autoEditUndoRequested = Signal()
     aiDenoiseChanged = Signal(bool, str)
 
     def __init__(self, parent=None):
@@ -169,6 +170,16 @@ class AutoEditPanel(QScrollArea):
         bbl.addWidget(self._auto_batch_btn)
         sec.add_row(batch_row)
 
+        self._auto_undo_btn = QPushButton("Undo Auto-Edit")
+        self._auto_undo_btn.setEnabled(False)
+        self._auto_undo_btn.setToolTip(
+            "Restore the adjustments from before the last Auto-Edit and remove the XMP\n"
+            "sidecar created by Auto-Edit. Enabled while the image still matches the\n"
+            "applied Auto-Edit result."
+        )
+        self._auto_undo_btn.clicked.connect(self.autoEditUndoRequested.emit)
+        sec.add_row(self._auto_undo_btn)
+
         self._auto_summary_lbl = QLabel(_INITIAL_SUMMARY)
         self._auto_summary_lbl.setObjectName("autoSummaryBox")
         self._auto_summary_lbl.setWordWrap(True)
@@ -230,6 +241,26 @@ class AutoEditPanel(QScrollArea):
             bool(self._auto_straighten_chk.isChecked()),
             self.auto_crop_card_enabled(),
         )
+
+    def set_auto_undo_enabled(self, enabled: bool) -> None:
+        btn = getattr(self, "_auto_undo_btn", None)
+        if btn is not None:
+            btn.setEnabled(bool(enabled))
+
+    def set_auto_edit_undone_message(self, removed_sidecar: bool = False,
+                                     restored_previous: bool = False) -> None:
+        lbl = getattr(self, "_auto_summary_lbl", None)
+        if lbl is None:
+            return
+        if removed_sidecar:
+            msg = ("<b>Auto-Edit undone.</b><br>Original adjustments restored and the "
+                   "XMP sidecar created by Auto-Edit was removed.")
+        elif restored_previous:
+            msg = ("<b>Auto-Edit undone.</b><br>Adjustments from before Auto-Edit were "
+                   "restored and the previous XMP sidecar state was put back.")
+        else:
+            msg = ("<b>Auto-Edit undone.</b><br>Adjustments from before Auto-Edit were restored.")
+        lbl.setText(msg)
 
     def set_auto_edit_proposal(self, proposal: AE.AutoEditProposal, applied: bool = False):
         a = proposal.analysis

@@ -775,6 +775,8 @@ def test_auto_edit_ai_denoise_controls_persistence_and_about_credits(qapp, tmp_p
         # Auto-Edit Strength defaults to a natural 60%, not 100%.
         assert ap._auto_strength.value() == pytest.approx(60.0)
         assert ap._auto_strength._default == pytest.approx(60.0)
+        assert ap._auto_undo_btn.text() == "Undo Auto-Edit"
+        assert ap._auto_undo_btn.isEnabled() is False
         # User toggles on and selects a different model -> persisted immediately.
         ap._auto_ai_chk.setChecked(True)
         QApplication.processEvents()
@@ -874,6 +876,141 @@ def test_auto_edit_ai_denoise_renders_preview(qapp, tmp_path, monkeypatch):
     finally:
         win.close(); win.deleteLater(); _flush_deferred_deletes()
         s.remove("auto_edit_ai_denoise"); s.remove("auto_edit_ai_model"); s.sync()
+
+def _ae_wait(win, cond, timeout=25.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        QApplication.processEvents()
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _ae_make_image(path):
+    from PIL import Image
+    rng = np.random.default_rng(11)
+    h, w = 240, 320
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    lum = 0.10 + 0.34 * (xx / w) + 0.12 * (yy / h) + 0.04 * np.sin(xx / 30.0)
+    img = np.stack([lum * 1.05, lum, lum * 0.88], -1)
+    img = np.clip(img + rng.normal(0, 0.012, img.shape), 0, 1).astype(np.float32)
+    Image.fromarray((img * 255.0).astype(np.uint8)).save(path)
+
+
+def test_auto_edit_undo_button_removes_created_sidecar_and_persists(qapp, tmp_path, monkeypatch):
+    """Undo Auto-Edit restores the pre-Auto state, removes its .xmp, and works after reopen."""
+    from darkframe.ui.main_window import MainWindow, _app_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    s = _app_settings()
+    for k in list(s.allKeys()):
+        if k.startswith("auto_edit_undo/"):
+            s.remove(k)
+    s.sync()
+    folder = tmp_path / "undo_auto"; folder.mkdir()
+    img_path = folder / "photo.png"
+    _ae_make_image(img_path)
+    sidecar = SC.sidecar_path(str(img_path))
+    assert not os.path.exists(sidecar)
+
+    win = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        win.resize(1000, 700); win.show(); QApplication.processEvents()
+        win.open_folder(str(folder))
+        assert _ae_wait(win, lambda: win.model.rowCount() >= 1, 15)
+        win._select_path(win.model.record(0).path)
+        _ae_wait(win, lambda: win._preview_count >= 1, 15)
+        assert win.auto_panel._auto_undo_btn.isEnabled() is False
+        win._run_auto_edit("general", 60.0, False, apply_changes=True)
+        assert _ae_wait(win, lambda: win._auto_edit_worker is None, 25)
+        assert win.auto_panel._auto_undo_btn.isEnabled() is True
+        assert not A.is_default(win.current_adj)
+        # Autosave writes the XMP sidecar that Auto-Edit is expected to make.
+        assert _ae_wait(win, lambda: os.path.isfile(sidecar), 6)
+        assert os.path.isfile(sidecar)
+    finally:
+        win.close(); win.deleteLater(); _flush_deferred_deletes()
+
+    # Reopen the app/window (same isolated QSettings): the undo button is still
+    # available and completely removes the sidecar Auto-Edit created.
+    win2 = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        win2.resize(1000, 700); win2.show(); QApplication.processEvents()
+        win2.open_folder(str(folder))
+        assert _ae_wait(win2, lambda: win2.model.rowCount() >= 1, 15)
+        win2._select_path(win2.model.record(0).path)
+        _ae_wait(win2, lambda: win2._preview_count >= 1, 15)
+        assert win2.auto_panel._auto_undo_btn.isEnabled() is True
+        win2.auto_panel._auto_undo_btn.click()
+        QApplication.processEvents()
+        assert not os.path.exists(sidecar)
+        assert A.is_default(win2.current_adj)
+        assert win2.auto_panel._auto_undo_btn.isEnabled() is False
+        _summary = win2.auto_panel._auto_summary_lbl.text().lower()
+        assert "auto-edit undone" in _summary and "removed" in _summary
+        assert win2.current_record is not None
+        assert win2.current_record.adjustments == A.adjustments_to_json(A.default_adjustments())
+    finally:
+        win2.close(); win2.deleteLater(); _flush_deferred_deletes()
+        for k in list(s.allKeys()):
+            if k.startswith("auto_edit_undo/"):
+                s.remove(k)
+        s.sync()
+
+
+def test_auto_edit_undo_restores_preexisting_manual_sidecar(qapp, tmp_path, monkeypatch):
+    """Undo Auto-Edit restores manual edits and an existing sidecar instead of deleting it."""
+    from darkframe.ui.main_window import MainWindow, _app_settings
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    s = _app_settings()
+    for k in list(s.allKeys()):
+        if k.startswith("auto_edit_undo/"):
+            s.remove(k)
+    s.sync()
+    folder = tmp_path / "undo_manual"; folder.mkdir()
+    img_path = folder / "manual.png"
+    _ae_make_image(img_path)
+    sidecar = SC.sidecar_path(str(img_path))
+    manual = A.default_adjustments()
+    manual["exposure"]["ev"] = 0.45
+    manual["picture_control"]["clarity"] = 12.0
+    SC.write_sidecar(str(img_path), manual, rating=3)
+    assert os.path.isfile(sidecar)
+    before_side = SC.read_sidecar(str(img_path))
+
+    win = MainWindow(open_last=False, restore_workspace=False)
+    try:
+        win.resize(1000, 700); win.show(); QApplication.processEvents()
+        win.open_folder(str(folder))
+        assert _ae_wait(win, lambda: win.model.rowCount() >= 1, 15)
+        win._select_path(win.model.record(0).path)
+        _ae_wait(win, lambda: win._preview_count >= 1, 15)
+        assert abs(win.current_adj["exposure"]["ev"] - 0.45) < 1e-6
+        win._run_auto_edit("general", 60.0, False, apply_changes=True)
+        assert _ae_wait(win, lambda: win._auto_edit_worker is None, 25)
+        # Auto-Edit overwrote the adjustments (and autosave the sidecar).
+        assert _ae_wait(win, lambda: SC.read_sidecar(str(img_path)) is not None, 5)
+        assert win.auto_panel._auto_undo_btn.isEnabled() is True
+        win.auto_panel._auto_undo_btn.click()
+        QApplication.processEvents()
+        assert os.path.isfile(sidecar)
+        after_side = SC.read_sidecar(str(img_path))
+        assert after_side is not None
+        assert abs(after_side["adjustments"]["exposure"]["ev"] - 0.45) < 1e-6
+        assert abs(after_side["adjustments"]["picture_control"]["clarity"] - 12.0) < 1e-6
+        assert after_side.get("rating") == 3
+        assert before_side is not None
+        assert win.auto_panel._auto_undo_btn.isEnabled() is False
+        assert abs(win.current_adj["exposure"]["ev"] - 0.45) < 1e-6
+        _summary = win.auto_panel._auto_summary_lbl.text().lower()
+        assert "auto-edit undone" in _summary and "restored" in _summary
+    finally:
+        win.close(); win.deleteLater(); _flush_deferred_deletes()
+        for k in list(s.allKeys()):
+            if k.startswith("auto_edit_undo/"):
+                s.remove(k)
+        s.sync()
+
 
 def test_logging_setup_rebinds_when_log_directory_changes(tmp_path, monkeypatch):
     """Changing LOCALAPPDATA must rebind the rotating handler (not keep writing to old dir)."""

@@ -323,6 +323,8 @@ class MainWindow(QMainWindow):
         self._batch_auto_worker: BatchAutoEditWorker | None = None
         self._auto_edit_worker: SingleAutoEditWorker | None = None
         self._auto_edit_gen: int = 0
+        # Full Auto-Edit undo records keyed by image path (persisted in QSettings).
+        self._auto_edit_undo: dict[str, dict] = {}
         self._print_worker: PrintRenderWorker | None = None
         self._active_cancel_cb = None
         self._full_res_active = False
@@ -2206,6 +2208,8 @@ class MainWindow(QMainWindow):
             lambda mode, st, straight: self._run_auto_edit(mode, st, straight, apply_changes=True)
         )
         self.auto_panel.autoEditBatchRequested.connect(self._run_batch_auto_edit)
+        self.auto_panel.autoEditUndoRequested.connect(self._undo_auto_edit)
+        self._load_auto_edit_undo()
 
         self._nav_toggle_btn.toggled.connect(self._set_navigator_visible)
         self.histogram.shadowClipClicked.connect(lambda: self.act_lost_shadows.trigger())
@@ -4030,6 +4034,7 @@ class MainWindow(QMainWindow):
                 if err:
                     errors.append(f"{os.path.basename(rec.path)}: {err}")
                     continue
+                self._forget_auto_undo(rec.path)
                 self._apply_new_adjustments(dfl)
                 reverted += 1
             else:
@@ -4045,6 +4050,7 @@ class MainWindow(QMainWindow):
                 self.model.set_edited(rec.path, False)
                 self.model.set_rotation(rec.path, 0)
                 self.model.set_flip(rec.path, False, False)
+                self._forget_auto_undo(rec.path)
                 reverted += 1
         if errors:
             self.status_msg.setText(
@@ -4436,6 +4442,351 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    # ------------------------------------------------------------------
+    # Full Auto-Edit undo (Auto-Edit panel button)
+    # ------------------------------------------------------------------
+    _AUTO_UNDO_MAX = 40
+
+    @staticmethod
+    def _auto_undo_sidecar_candidates(path: str) -> list[str]:
+        base, _ = os.path.splitext(path)
+        out: list[str] = []
+        seen: set[str] = set()
+        for cand in (SC.sidecar_path(path), path + ".xmp", path + ".XMP",
+                     base + ".xmp", base + ".XMP"):
+            key = os.path.normcase(os.path.abspath(cand))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(cand)
+        return out
+
+    def _capture_auto_undo_sidecars(self, path: str) -> dict:
+        """Snapshot the raw XMP sidecar byte state so undo can restore/remove it exactly."""
+        cands = self._auto_undo_sidecar_candidates(path)
+        backups: dict[str, bytes] = {}
+        for cand in cands:
+            try:
+                if os.path.isfile(cand):
+                    with open(cand, "rb") as fh:
+                        backups[cand] = fh.read()
+            except OSError:
+                pass
+        return {"sidecar_candidates": cands, "sidecar_backups": backups}
+
+    @staticmethod
+    def _auto_undo_settings_key(path: str) -> str:
+        import hashlib
+        key = os.path.normcase(os.path.abspath(path)).encode("utf-8", "surrogatepass")
+        return "auto_edit_undo/" + hashlib.sha1(key).hexdigest()
+
+    @staticmethod
+    def _encode_auto_undo_entry(entry: dict) -> str:
+        backups = {str(p): base64.b64encode(bytes(b)).decode("ascii")
+                   for p, b in (entry.get("sidecar_backups") or {}).items()}
+        payload = {
+            "path": entry.get("path", ""),
+            "baseline_adj": entry.get("baseline_adj", {}),
+            "applied_sig": entry.get("applied_sig", ""),
+            "sidecar_candidates": list(entry.get("sidecar_candidates") or []),
+            "sidecar_backups": backups,
+            "saved_at": float(entry.get("saved_at", 0.0) or 0.0),
+        }
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+    @staticmethod
+    def _decode_auto_undo_entry(raw) -> dict | None:
+        if not isinstance(raw, str) or not raw:
+            return None
+        try:
+            d = json.loads(raw)
+            if not isinstance(d, dict):
+                return None
+            path = str(d.get("path") or "")
+            base = d.get("baseline_adj")
+            if not path or not isinstance(base, dict):
+                return None
+            backups: dict[str, bytes] = {}
+            raw_backups = d.get("sidecar_backups")
+            if isinstance(raw_backups, dict):
+                for p, b in raw_backups.items():
+                    if not isinstance(p, str) or not isinstance(b, str):
+                        continue
+                    try:
+                        backups[p] = base64.b64decode(b.encode("ascii"))
+                    except Exception:  # noqa: BLE001
+                        continue
+            cands = [str(c) for c in (d.get("sidecar_candidates") or []) if isinstance(c, str)]
+            return {
+                "path": path,
+                "baseline_adj": A.normalize(base),
+                "applied_sig": str(d.get("applied_sig") or ""),
+                "sidecar_candidates": cands,
+                "sidecar_backups": backups,
+                "saved_at": float(d.get("saved_at", 0.0) or 0.0),
+            }
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _load_auto_edit_undo(self) -> None:
+        entries: dict[str, dict] = {}
+        try:
+            for key in self.settings.allKeys():
+                if not str(key).startswith("auto_edit_undo/"):
+                    continue
+                entry = self._decode_auto_undo_entry(self.settings.value(key))
+                if entry is not None:
+                    entries[entry["path"]] = entry
+        except Exception as exc:  # noqa: BLE001
+            _LOG.debug("Could not load Auto-Edit undo records: %s", exc)
+        self._auto_edit_undo = entries
+
+    def _persist_auto_undo_entry(self, path: str) -> None:
+        try:
+            entry = self._auto_edit_undo.get(path)
+            key = self._auto_undo_settings_key(path)
+            if entry is None:
+                self.settings.remove(key)
+            else:
+                self.settings.setValue(key, self._encode_auto_undo_entry(entry))
+            self.settings.sync()
+        except Exception as exc:  # noqa: BLE001
+            _LOG.debug("Could not persist Auto-Edit undo record: %s", exc)
+
+    def _prune_auto_edit_undo(self) -> None:
+        entries = getattr(self, "_auto_edit_undo", None)
+        if not entries or len(entries) <= self._AUTO_UNDO_MAX:
+            return
+        ordered = sorted(entries.items(),
+                         key=lambda kv: float(kv[1].get("saved_at", 0.0) or 0.0),
+                         reverse=True)
+        keep = {p for p, _ in ordered[:self._AUTO_UNDO_MAX]}
+        for p in list(entries.keys()):
+            if p in keep:
+                continue
+            entries.pop(p, None)
+            try:
+                self.settings.remove(self._auto_undo_settings_key(p))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.settings.sync()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _forget_auto_undo(self, path: str) -> None:
+        entries = getattr(self, "_auto_edit_undo", None)
+        if not entries:
+            return
+        entries.pop(path, None)
+        try:
+            self.settings.remove(self._auto_undo_settings_key(path))
+            self.settings.sync()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _remember_auto_edit_baseline(self, path: str, new_adj: dict,
+                                     baseline_adj: dict | None = None,
+                                     sidecar_snapshot: dict | None = None) -> None:
+        if not path:
+            return
+        try:
+            new_sig = A.adjustments_to_json(A.normalize(new_adj))
+            if baseline_adj is None:
+                base_src = self.current_adj if path == self.current_path else A.default_adjustments()
+            else:
+                base_src = baseline_adj
+            base_adj = A.normalize(copy.deepcopy(base_src))
+        except Exception:  # noqa: BLE001
+            return
+        pre_sig = A.adjustments_to_json(base_adj)
+        entries = getattr(self, "_auto_edit_undo", None)
+        if entries is None:
+            self._auto_edit_undo = entries = {}
+        entry = entries.get(path)
+        if entry is not None and entry.get("applied_sig") == pre_sig:
+            # Another Auto-Edit over the same still-active Auto-Edit result:
+            # keep the earliest pre-Auto-Edit baseline and sidecar snapshot.
+            entry["applied_sig"] = new_sig
+            entry["saved_at"] = time.time()
+        else:
+            snap = sidecar_snapshot if isinstance(sidecar_snapshot, dict) else None
+            if snap is None:
+                snap = self._capture_auto_undo_sidecars(path)
+            entry = {
+                "path": path,
+                "baseline_adj": base_adj,
+                "applied_sig": new_sig,
+                "sidecar_candidates": list(snap.get("sidecar_candidates") or
+                                           self._auto_undo_sidecar_candidates(path)),
+                "sidecar_backups": dict(snap.get("sidecar_backups") or {}),
+                "saved_at": time.time(),
+            }
+            entries[path] = entry
+        self._persist_auto_undo_entry(path)
+        self._prune_auto_edit_undo()
+
+    def _auto_undo_available(self) -> bool:
+        path = self.current_path
+        if not path:
+            return False
+        if self._auto_edit_worker is not None and self._auto_edit_worker.isRunning():
+            return False
+        if self._batch_auto_worker is not None and self._batch_auto_worker.isRunning():
+            return False
+        entry = getattr(self, "_auto_edit_undo", {}).get(path)
+        if entry is None:
+            return False
+        try:
+            return A.adjustments_to_json(self.current_adj) == entry.get("applied_sig")
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _sync_auto_undo_button(self) -> None:
+        if not hasattr(self, "auto_panel"):
+            return
+        try:
+            self.auto_panel.set_auto_undo_enabled(self._auto_undo_available())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _restore_auto_edit_sidecars(self, entry: dict,
+                                    remove_created: bool = True) -> tuple[bool, bool, list[str]]:
+        """Restore pre-Auto-Edit sidecar bytes and remove Auto-Edit-created sidecars."""
+        backups = dict(entry.get("sidecar_backups") or {})
+        candidates = list(entry.get("sidecar_candidates") or [])
+        if not candidates:
+            candidates = self._auto_undo_sidecar_candidates(str(entry.get("path") or ""))
+        back_norm = {os.path.normcase(os.path.abspath(p)): (p, bytes(b))
+                     for p, b in backups.items()}
+        removed_created = False
+        restored_existing = False
+        errors: list[str] = []
+        for cand in candidates:
+            if not os.path.exists(cand):
+                continue
+            key = os.path.normcase(os.path.abspath(cand))
+            if key in back_norm:
+                continue
+            if not remove_created:
+                break
+            try:
+                os.remove(cand)
+                removed_created = True
+            except OSError as exc:
+                errors.append(f"{os.path.basename(cand)}: {exc}")
+        for key, (bp, data) in back_norm.items():
+            cur = None
+            try:
+                if os.path.isfile(bp):
+                    with open(bp, "rb") as fh:
+                        cur = fh.read()
+                if cur == data:
+                    restored_existing = True
+                    continue
+                tmp = bp + f".{os.getpid()}.undo.tmp"
+                try:
+                    with open(tmp, "wb") as fh:
+                        fh.write(data)
+                    os.replace(tmp, bp)
+                finally:
+                    try:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                    except OSError:
+                        pass
+                restored_existing = True
+            except OSError as exc:
+                errors.append(f"{os.path.basename(bp)}: {exc}")
+        return removed_created, restored_existing, errors
+
+    def _undo_auto_edit(self) -> None:
+        path = self.current_path
+        if not path:
+            return
+        entry = getattr(self, "_auto_edit_undo", {}).get(path)
+        if entry is None:
+            self.status_msg.setText("Nothing to undo — no Auto-Edit is active for this image.")
+            self._sync_auto_undo_button()
+            return
+        if ((self._auto_edit_worker is not None and self._auto_edit_worker.isRunning())
+                or (self._batch_auto_worker is not None and self._batch_auto_worker.isRunning())):
+            self.status_msg.setText("Wait for Auto-Edit to finish before undoing.")
+            return
+        try:
+            cur_sig = A.adjustments_to_json(self.current_adj)
+        except Exception:  # noqa: BLE001
+            cur_sig = ""
+        if cur_sig != entry.get("applied_sig"):
+            self.status_msg.setText("Manual edits changed this image — use Undo (Ctrl+Z) instead.")
+            self._sync_auto_undo_button()
+            return
+        baseline = A.normalize(copy.deepcopy(entry.get("baseline_adj") or A.default_adjustments()))
+        self._flush_history()
+        target_sig = A.adjustments_to_json(baseline)
+        idx = None
+        for i in range(len(self._history) - 1, -1, -1):
+            try:
+                if A.adjustments_to_json(self._history[i]) == target_sig:
+                    idx = i
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        if idx is not None:
+            self._hist_index = idx
+        else:
+            # Switched away and back (history reset): make the baseline the undo point.
+            self._history = [copy.deepcopy(baseline)]
+            self._history_labels = ["Original"]
+            self._hist_index = 0
+        self._apply_history_state(baseline)
+        self._autosave_timer.stop()
+        rec_cur = self.current_record
+        has_meta = bool(rec_cur is not None and (
+            int(rec_cur.rating or 0) > 0 or int(rec_cur.label or 0) > 0
+            or bool(rec_cur.protected) or SC.has_iptc(self._current_iptc)
+            or bool(self._current_gps) or bool(self._snapshots)))
+        removed, restored, errors = self._restore_auto_edit_sidecars(
+            entry, remove_created=not has_meta)
+        if (not restored) and ((not A.is_default(baseline)) or has_meta):
+            if rec_cur is not None:
+                try:
+                    SC.write_sidecar(path, baseline,
+                                     rating=rec_cur.rating, label=rec_cur.label,
+                                     protected=rec_cur.protected,
+                                     iptc=self._current_iptc,
+                                     gps=self._current_gps if self._current_gps is not None else {},
+                                     snapshots=self._snapshots)
+                    restored = True
+                    removed = False
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(str(exc))
+        rec = self.current_record
+        adj_js = A.adjustments_to_json(baseline)
+        if rec is not None:
+            try:
+                self.catalog.update_meta(rec.path, adjustments=adj_js)
+            except Exception:  # noqa: BLE001
+                pass
+            rec.adjustments = adj_js
+            self.model.set_edited(rec.path, bool(A.modified_sections(baseline)))
+            self._sync_thumb_geom(rec.path, baseline)
+        self._dirty = False
+        self._forget_auto_undo(path)
+        self.auto_panel.set_auto_edit_undone_message(removed_sidecar=removed,
+                                                     restored_previous=restored)
+        if removed:
+            self.status_saved.setVisible(False)
+        if errors:
+            self.status_msg.setText(f"Auto-Edit undone with sidecar warning: {errors[0]}")
+        else:
+            self.status_msg.setText(
+                "Auto-Edit undone — previous adjustments restored"
+                + (" and the XMP sidecar it created was removed." if removed else ".")
+            )
+        self._update_actions()
+        self._sync_auto_undo_button()
+
     def _run_auto_edit(self, mode: str, strength: float, include_straighten: bool,
                        apply_changes: bool = True,
                        ai_denoise: bool | None = None,
@@ -4478,22 +4829,33 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             if rgen != self._auto_edit_gen or rpath != self.current_path:
+                self._update_actions()
                 return
             if err or proposal is None:
                 self.status_msg.setText(f"Auto-Edit failed: {err or 'no proposal'}")
+                self._update_actions()
                 return
             self._finish_auto_edit_proposal(proposal, strength, apply_changes)
 
         worker.ready.connect(on_ready)
         worker.start()
+        self._update_actions()
 
     def _finish_auto_edit_proposal(self, proposal, strength: float, apply_changes: bool):
         scene_lbl = AE.MODE_LABELS.get(proposal.used_mode, proposal.used_mode)
         if apply_changes:
+            # Persist any pending manual pre-Auto-Edit edits first so the undo
+            # baseline and its sidecar snapshot agree with the pre-Auto state.
+            if self._dirty:
+                self._flush_history()
+                self._autosave_timer.stop()
+                self._write_sidecar(silent=True)
+            self._remember_auto_edit_baseline(self.current_path, proposal.adjustments)
             self._apply_new_adjustments(proposal.adjustments)
             self.auto_panel.set_auto_edit_proposal(proposal, applied=True)
             self.status_msg.setText(
-                f"Auto-Edit applied ({scene_lbl}, {int(round(strength))}%) — Ctrl+Z to undo"
+                f"Auto-Edit applied ({scene_lbl}, {int(round(strength))}%) — "
+                f"Undo Auto-Edit or Ctrl+Z to undo"
             )
         else:
             self.auto_panel.set_auto_edit_proposal(proposal, applied=False)
@@ -4501,6 +4863,7 @@ class MainWindow(QMainWindow):
                 f"Analyzed: {scene_lbl} · Focus {proposal.analysis.focus_label} · "
                 f"{len(proposal.changes_summary)} proposed adjustment(s)"
             )
+        self._update_actions()
 
     def _run_batch_auto_edit(self, mode: str, strength: float, include_straighten: bool,
                              include_card_crop: bool,
@@ -4520,6 +4883,20 @@ class MainWindow(QMainWindow):
         if self.current_path and self._dirty:
             self._flush_history()
             self._save_if_dirty()
+        # Snapshot each target's pre-Auto-Edit adjustments + raw sidecar state
+        # before the background worker starts overwriting sidecars.
+        batch_baselines: dict[str, dict] = {}
+        for _rec in targets:
+            try:
+                _side = SC.read_sidecar(_rec.path)
+                _base = (_side.get("adjustments") if isinstance(_side, dict) else None) or A.default_adjustments()
+                _base = A.normalize(copy.deepcopy(_base))
+            except Exception:  # noqa: BLE001
+                _base = A.default_adjustments()
+            batch_baselines[_rec.path] = {
+                "baseline_adj": _base,
+                "sidecar_snapshot": self._capture_auto_undo_sidecars(_rec.path),
+            }
         paths = [r.path for r in targets]
         worker = BatchAutoEditWorker(
             paths, self.catalog.path, mode=mode, strength=strength,
@@ -4531,6 +4908,11 @@ class MainWindow(QMainWindow):
         worker.progress.connect(lambda d, t: self._update_status_task(d, t, f"Batch Auto-Edit… ({d}/{t})", token=_btoken))
 
         def on_item(p: str, new_adj: dict, _summary: str):
+            _base = batch_baselines.get(p)
+            if _base is not None:
+                self._remember_auto_edit_baseline(
+                    p, new_adj, baseline_adj=_base.get("baseline_adj"),
+                    sidecar_snapshot=_base.get("sidecar_snapshot"))
             row = self.model.row_for_path(p)
             if row >= 0:
                 rec = self.model.record(row)
@@ -4540,11 +4922,14 @@ class MainWindow(QMainWindow):
             self._sync_thumb_geom(p, new_adj)
             if p == self.current_path:
                 self._apply_new_adjustments(new_adj)
+            else:
+                self._update_actions()
 
         def on_done(ok: int, errors: list):
             self._end_status_task(_btoken)
             self._batch_auto_worker = None
             self.auto_panel.clear_auto_edit_proposal()
+            self._update_actions()
             try:
                 worker.deleteLater()
             except Exception:
@@ -4559,6 +4944,7 @@ class MainWindow(QMainWindow):
         worker.itemUpdated.connect(on_item)
         worker.doneOk.connect(on_done)
         worker.start()
+        self._update_actions()
 
     def _on_brush_scale_requested(self, factor: float):
         if self._tool == "spots":
@@ -5844,6 +6230,7 @@ class MainWindow(QMainWindow):
         else:
             self.quick_star_bar.set_rating(0)
             self.quick_label_bar.set_label(0)
+        self._sync_auto_undo_button()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
