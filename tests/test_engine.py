@@ -1545,6 +1545,40 @@ def test_auto_edit_low_light_is_restrained():
     assert all("Active D-Lighting" not in c for c in prop.changes_summary)
 
 
+def test_auto_edit_analysis_tails_and_gray_edge_white_balance():
+    """Auto Levels tails are monotonic; Gray-Edge WB sees textured casts and ignores tiny inputs."""
+    import cv2
+    import math
+    from darkframe.engine import auto_edit as AE
+
+    rng = np.random.default_rng(21)
+    h, w = 240, 360
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = np.stack([0.35 + 0.25 * (xx / w), 0.38 + 0.18 * np.sin(yy / 30.0),
+                     0.32 + 0.10 * np.cos(xx / 25.0)], -1).astype(np.float32)
+    base += rng.normal(0, 0.03, base.shape).astype(np.float32)
+    base = np.clip(cv2.GaussianBlur(base, (0, 0), 0.8), 0.0, 1.0)
+    info = AE.analyze_image(base, {"iso": 400})
+    assert info.p002 <= info.p01 <= info.p05 <= info.median_luma <= info.p95 <= info.p99 <= info.p998
+    assert 0.15 < (info.p998 - info.p002) < 1.0
+
+    lin = np.power(np.clip(base, 0.0, 1.0), np.float32(2.2))
+    mx = base.max(axis=2); mn = base.min(axis=2)
+    valid = (mx > 0.04) & (mx < 0.96)
+    ge_rb, ge_gm, ge_ok = AE._gray_edge_cast(lin, valid)
+    assert ge_ok is True
+    assert math.isfinite(ge_rb) and math.isfinite(ge_gm)
+    assert -1.5 <= ge_rb <= 1.5 and -0.8 <= ge_gm <= 0.8
+    assert AE._gray_edge_cast(np.ones((2, 2, 3), np.float32), np.ones((2, 2), bool))[2] is False
+
+    # Strong warm / cool casts on a textured neutral-ish scene yield the right signs.
+    warm = np.clip(np.stack([base[..., 0] * 1.28, base[..., 1] * 1.02, base[..., 2] * 0.78], -1), 0, 1)
+    cool = np.clip(np.stack([base[..., 0] * 0.80, base[..., 1] * 1.0, base[..., 2] * 1.26], -1), 0, 1)
+    wrb, wgm, wconf = AE._estimate_wb_cast(warm)
+    crb, cgm, cconf = AE._estimate_wb_cast(cool)
+    assert wrb > 0.10 and crb < -0.10 and wconf >= 0.4 and cconf >= 0.4
+
+
 def test_auto_edit_default_strength_and_anti_blowout_guards():
     """Auto-Edit must default to a gentle strength and protect existing exposure.
 
@@ -1581,8 +1615,9 @@ def test_auto_edit_default_strength_and_anti_blowout_guards():
     assert AE.propose_edits(card_img, mode="card_document", strength="bogus").strength == AE.DEFAULT_STRENGTH
     assert 0.0 < p_default.adjustments["picture_control"]["clarity"] < p_full.adjustments["picture_control"]["clarity"]
 
-    # 2. A balanced scene keeps its exposure and white point (no forced brightening).
-    lum = 0.20 + 0.38 * (xx / w) + 0.06 * np.sin(xx / 40.0) * np.cos(yy / 50.0)
+    # 2. A normal-contrast balanced scene keeps its exposure and white point
+    #    (no forced brightening).
+    lum = 0.10 + 0.68 * (xx / w) + 0.05 * np.sin(xx / 40.0) * np.cos(yy / 50.0)
     balanced = np.stack([lum * 1.03, lum, lum * 0.93], -1).astype(np.float32)
     balanced += cv2.GaussianBlur(rng.normal(0, 0.015, balanced.shape).astype(np.float32), (0, 0), 1.0)
     balanced = np.clip(balanced, 0.0, 1.0)
@@ -1622,6 +1657,54 @@ def test_auto_edit_default_strength_and_anti_blowout_guards():
     prop_80 = AE.propose_edits(img80, mode="general", strength=100.0)
     assert prop_80.adjustments["exposure"]["ev"] <= 0.06
     assert prop_80.adjustments["active_dlighting"] == "off"
+
+    # 4b. Low-contrast hazy frame: Auto Levels restores tonal separation with a
+    #     bounded 1.30x gain + gamma compensation, keeping median/brightness stable.
+    lum_h = 0.42 + 0.18 * (xx / w) + 0.08 * np.sin(xx / 60.0) * np.cos(yy / 40.0)
+    hazy = np.stack([lum_h * 0.95, lum_h, lum_h * 1.08], -1).astype(np.float32)
+    hazy[:100] = [0.55, 0.62, 0.72]
+    hazy[100:160] = [0.40, 0.48, 0.34]
+    hazy[160:] = np.stack([lum_h[160:] * 0.85, lum_h[160:] * 0.95,
+                           lum_h[160:] * 0.72], -1)
+    hazy = np.clip(cv2.GaussianBlur(hazy, (0, 0), 2.0), 0.0, 1.0)
+    prop_l = AE.propose_edits(hazy, mode="landscape", strength=100.0)
+    aj_l = prop_l.adjustments
+    assert aj_l["exposure"]["ev"] == 0.0
+    assert aj_l["active_dlighting"] == "off"
+    assert aj_l["levels_curves"]["in_white"] < 250.0
+    assert aj_l["levels_curves"]["in_black"] > 5.0
+    base_l = pipeline.develop(develop_display(hazy), None)
+    out_l = pipeline.develop(develop_display(hazy), aj_l)
+    ll0 = base_l[..., 0] * 0.2126 + base_l[..., 1] * 0.7152 + base_l[..., 2] * 0.0722
+    ll1 = out_l[..., 0] * 0.2126 + out_l[..., 1] * 0.7152 + out_l[..., 2] * 0.0722
+    span0 = float(np.percentile(ll0, 99.0) - np.percentile(ll0, 1.0))
+    span1 = float(np.percentile(ll1, 99.0) - np.percentile(ll1, 1.0))
+    assert span1 > span0 * 1.25
+    assert abs(float(np.median(ll1)) - float(np.median(ll0))) < 0.035
+    assert abs(float(ll1.mean()) - float(ll0.mean())) < 0.03
+    assert luma_stats(out_l)[2] <= luma_stats(base_l)[2] + 0.002
+
+    # 4c. Backlit portrait/window: targeted Shadow Lift opens the dark subject
+    #     without clipping the bright window, and black-point cleanup is skipped.
+    backlit = np.full((h, w, 3), 0.14, np.float32)
+    backlit[:, :130] = [0.85, 0.86, 0.80]
+    backlit[80:280, 240:360] = [0.35, 0.25, 0.19]
+    backlit[80:150, 280:330] = [0.28, 0.19, 0.14]
+    backlit = np.clip(cv2.GaussianBlur(backlit, (0, 0), 4.0), 0.0, 1.0)
+    prop_bl = AE.propose_edits(backlit, mode="portrait", strength=100.0)
+    aj_bl = prop_bl.adjustments
+    assert aj_bl["active_dlighting"] == "off"
+    assert aj_bl["light_color"]["shadow"] >= 20.0
+    assert aj_bl["levels_curves"]["in_black"] == 0.0
+    base_bl = pipeline.develop(develop_display(backlit), None)
+    out_bl = pipeline.develop(develop_display(backlit), aj_bl)
+    lb0 = base_bl[..., 0] * 0.2126 + base_bl[..., 1] * 0.7152 + base_bl[..., 2] * 0.0722
+    lb1 = out_bl[..., 0] * 0.2126 + out_bl[..., 1] * 0.7152 + out_bl[..., 2] * 0.0722
+    face0 = float(lb0[90:140, 285:325].mean())
+    face1 = float(lb1[90:140, 285:325].mean())
+    assert face1 > face0 + 0.02
+    assert luma_stats(out_bl)[2] <= luma_stats(base_bl)[2] + 0.002
+    assert luma_stats(out_bl)[0] <= luma_stats(base_bl)[0] + 0.05
 
     # 5. High-key card: no ADL/white-point blowout; brightness and highlights stay put.
     card_hi = np.full((h, w, 3), 0.93, np.float32)

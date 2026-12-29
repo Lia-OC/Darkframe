@@ -74,6 +74,8 @@ class ImageAnalysis:
     card_quad: tuple[tuple[float, float], ...] | None = None
     sky_soft_fraction: float = 0.0   # open sky incl. pale/hazy blue sky (0..1)
     outdoor_detected: bool = False   # outdoor (landscape / nature / urban) cue
+    p002: float = 0.0                # 0.2 % black tail (Auto Levels clipping budget)
+    p998: float = 1.0                # 99.8 % white tail (Auto Levels clipping budget)
 
 
 @dataclass
@@ -228,8 +230,38 @@ def _skin_coherence(mask: np.ndarray) -> tuple[float, float, float, float]:
             float(best_fill), float(total_blob) / total)
 
 
+def _gray_edge_cast(lin: np.ndarray, valid: np.ndarray) -> tuple[float, float, bool]:
+    """First-order Gray-Edge illuminant estimate (van de Weijer et al. 2007).
+
+    Works on linear-light spatial gradients rather than absolute surface colours,
+    so large coloured objects (sky, foliage, painted walls) bias it less than
+    Grey-World/Shades-of-Gray. Returns (rb_log2, gm_log2, available).
+    """
+    if lin.ndim != 3 or lin.shape[0] < 4 or lin.shape[1] < 4:
+        return 0.0, 0.0, False
+    vx = valid[:, 1:] & valid[:, :-1]
+    vy = valid[1:, :] & valid[:-1, :]
+    dx = np.abs(lin[:, 1:, :] - lin[:, :-1, :])
+    dy = np.abs(lin[1:, :, :] - lin[:-1, :, :])
+    gx = dx[vx]
+    gy = dy[vy]
+    if gx.size == 0 or gy.size == 0:
+        return 0.0, 0.0, False
+    g = np.concatenate([gx.reshape(-1, 3), gy.reshape(-1, 3)], axis=0)
+    if len(g) > 200000:
+        g = g[:: max(1, len(g) // 200000)]
+    g = g[g.max(axis=1) > 0.002]
+    if len(g) < 128:
+        return 0.0, 0.0, False
+    p = 6.0
+    m = np.power(np.mean(np.power(g + 1e-8, p), axis=0), 1.0 / p)
+    rb = math.log2(float(m[0] + 1e-7) / float(m[2] + 1e-7))
+    gm = math.log2(float(m[1] + 1e-7) / math.sqrt(float(m[0] * m[2]) + 1e-14))
+    return float(np.clip(rb, -1.5, 1.5)), float(np.clip(gm, -0.8, 0.8)), True
+
+
 def _estimate_wb_cast(rgb: np.ndarray) -> tuple[float, float, float]:
-    """Hybrid Shades-of-Gray (Minkowski p=6 in linear light) + Neutral-Highlight WB estimator.
+    """Hybrid color-constancy WB estimator (Shades-of-Gray + neutral patch + Gray-Edge agreement).
 
     Returns (rb_log2, gm_log2, confidence):
       - rb_log2 > 0 means image is warm (excess R vs B)
@@ -266,6 +298,18 @@ def _estimate_wb_cast(rgb: np.ndarray) -> tuple[float, float, float]:
         rb = sog_rb * 0.55
         gm = sog_gm * 0.55
         conf = 0.45
+
+    # 3. Gray-Edge cross-check / confidence damping: when the gradient-based
+    # estimator disagrees (ambiguous mixed/colourful lighting), scale the cast
+    # estimate back instead of over-neutralising a scene that was intentionally
+    # warm/cool. Agreeing estimators preserve the full correction.
+    ge_rb, ge_gm, ge_ok = _gray_edge_cast(lin, valid)
+    if ge_ok and (abs(rb) > 0.35 or abs(gm) > 0.25):
+        disagreement = 0.5 * (abs(rb - ge_rb) + abs(gm - ge_gm))
+        agree = math.exp(-disagreement / 0.30)
+        damp = 0.5 + 0.5 * agree
+        rb *= damp
+        gm *= damp
 
     return float(np.clip(rb, -1.5, 1.5)), float(np.clip(gm, -0.8, 0.8)), float(conf)
 
@@ -499,8 +543,8 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
     gray_u8 = np.clip(gray_f + 0.5, 0, 255).astype(np.uint8)
 
     # 1. Exposure & dynamic range
-    pcts = np.percentile(l, [1, 5, 25, 50, 75, 95, 99])
-    p01, p05, p25, p50, p75, p95, p99 = [float(v) for v in pcts]
+    pcts = np.percentile(l, [0.2, 1, 5, 25, 50, 75, 95, 99, 99.8])
+    p002, p01, p05, p25, p50, p75, p95, p99, p998 = [float(v) for v in pcts]
     mean_l = float(l.mean())
     clip_hi = float((small.max(axis=2) >= 0.985).mean())
     clip_lo = float((l <= 0.02).mean())
@@ -781,6 +825,7 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
     return ImageAnalysis(
         mean_luma=mean_l, median_luma=p50,
         p01=p01, p05=p05, p25=p25, p75=p75, p95=p95, p99=p99,
+        p002=p002, p998=p998,
         clip_hi=clip_hi, clip_lo=clip_lo, dynamic_span=dyn_span, backlit_score=backlit,
         wb_rb_log2=wb_rb, wb_gm_log2=wb_gm, wb_confidence=wb_conf,
         mean_sat=mean_sat, p90_sat=p90_sat,
@@ -940,12 +985,12 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
     target_mid = {
         "card_document": 0.51,
         "portrait": 0.42,
-        "landscape": 0.40,
-        "outdoor_urban": 0.40,
+        "landscape": 0.42,
+        "outdoor_urban": 0.42,
         # Low-light shots are intentionally dark: keep the night mood, lift gently.
         "low_light": 0.26,
         "macro_product": 0.40,
-        "general": 0.40,
+        "general": 0.42,
     }[used_mode]
     cur_mid = max(0.06, info.median_luma * 0.65 + info.mean_luma * 0.35)
     ev_gain = {
@@ -1000,7 +1045,7 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         if used_mode == "card_document" and info.median_luma > 0.75:
             raw_ev = max(raw_ev, -0.12)
     # Deadband: avoid visibly moving exposure for frames already in a natural range.
-    if abs(raw_ev) < 0.09:
+    if abs(raw_ev) < 0.11:
         raw_ev = 0.0
     ev = round(_scale_val(raw_ev, s), 2)
     if abs(ev) >= 0.05:
@@ -1049,16 +1094,24 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
             parts.append(f"Tint {tn:+.0f}")
         changes.append("White Balance " + ", ".join(parts))
 
-    # ---- 3. Levels (black/white point cleanup for flat histograms & text contrast) ----
-    # White-point handling used to force in_white <= 238-240, which brightened every
-    # normal image by ~6-7% and pushed highlights toward clipping. It is now a
-    # near-no-op (at most ~1% stretch, only for genuinely low-white images without
-    # existing clipping); black-point cleanup remains for hazy/lifted blacks.
-    if ((not flat_image) and used_mode != "low_light" and abs(ev) < 0.09
-            and (info.dynamic_span < 0.88 or used_mode == "card_document")
-            and (info.p01 < 0.30 or used_mode == "card_document")):
+    # ---- 3. Auto Levels (contrast restoration with a 0.2% clipping budget) ----
+    # Inspired by RawTherapee/darktable Auto Levels and AutoLevels: measure the
+    # 0.2%/99.8% tail range, and for genuinely low-contrast frames expand that
+    # range with a bounded gain (max 1.30x) while compensating gamma so the
+    # median stays put. This improves hazy/flat photos without the old mistake
+    # of forcing in_white to 238-240 on every normal image (blow-out). High-key
+    # and clipped frames only get gentle black-point cleanup.
+    auto_levels_gain = 1.0
+    span_tail = max(0.0, info.p998 - info.p002)
+    low_contrast_ok = bool(span_tail < 0.68 and info.clip_hi <= 0.005 and info.clip_lo <= 0.03)
+    levels_allowed = bool((not flat_image) and used_mode != "low_light"
+                          and (abs(ev) < 0.09 or (low_contrast_ok and abs(ev) < 0.25)))
+    normal_levels_ok = bool((info.dynamic_span < 0.88 or used_mode == "card_document")
+                            and (info.p01 < 0.30 or used_mode == "card_document"))
+    if levels_allowed and (low_contrast_ok or normal_levels_ok):
         # Bright/high-key scenes (snow/fog/white studio) often have p01 >> 0.3;
-        # black-point stretching there just crushes whites/greys, so skip it.
+        # black-point stretching there just crushes whites/greys, so skip it
+        # unless low-contrast expansion is explicitly allowed.
         if used_mode == "card_document":
             in_b = max(0.0, min(14.0, (info.p01 - 0.01) * 255.0 * 0.70))
         elif used_mode == "portrait":
@@ -1069,15 +1122,53 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
             in_b = max(0.0, min(5.0, (info.p01 - 0.015) * 255.0 * 0.25))
         else:
             in_b = max(0.0, min(12.0, (info.p01 - 0.015) * 255.0 * 0.45))
-        if info.p99 >= 0.94 or info.clip_hi > 0.005:
-            in_w = 255.0
-        else:
+        # Backlit/high-DR scenes are about opening shadows, not crushing them:
+        # don't let black-point cleanup cancel the targeted Shadow Lift below.
+        if info.backlit_score > 0.32 or (used_mode == "portrait" and info.p25 < 0.26
+                                         and info.median_luma < 0.30):
+            in_b = 0.0
+        in_w = 255.0
+        gamma_lvl = 1.0
+        if low_contrast_ok:
+            target_span = {
+                "card_document": 0.70, "portrait": 0.68, "landscape": 0.74,
+                "outdoor_urban": 0.72, "macro_product": 0.70, "general": 0.72,
+            }[used_mode]
+            gain_des = min(1.30, max(1.0, target_span / max(span_tail, 0.04)))
+            if gain_des > 1.03:
+                win = 1.0 / gain_des
+                slack = max(0.0, win - span_tail)
+                b_lvl = max(0.0, info.p002 - slack * 0.5)
+                w_lvl = min(1.0, b_lvl + win)
+                if w_lvl < info.p998:
+                    w_lvl = min(1.0, info.p998)
+                    b_lvl = max(0.0, w_lvl - win)
+                p50n = (info.median_luma - b_lvl) / max(w_lvl - b_lvl, 1e-4)
+                tm = float(np.clip(info.median_luma, 0.06, 0.94))
+                if abs(ev) > 1e-4:
+                    # Account for exposure already applied before Levels so gamma
+                    # compensation keeps the post-EV median where it should be.
+                    _lin_m = (((tm + 0.055) / 1.055) ** 2.4) if tm > 0.04045 else (tm / 12.92)
+                    _lin_m *= 2.0 ** float(ev)
+                    tm = (1.055 * (_lin_m ** (1.0 / 2.4)) - 0.055) if _lin_m > 0.0031308 else (12.92 * _lin_m)
+                    tm = float(np.clip(tm, 0.06, 0.94))
+                if 0.02 < p50n < 0.98 and tm > 0.02:
+                    gamma_lvl = float(np.clip(math.log(p50n) / math.log(tm), 0.80, 1.26))
+                in_b = max(in_b, b_lvl * 255.0)
+                in_w = w_lvl * 255.0
+                auto_levels_gain = gain_des
+        elif info.p99 < 0.94 and info.clip_hi <= 0.005:
+            # Gentle white cleanup only when the image genuinely has no near-white
+            # tones; still capped at 252 (<=1.2 % stretch).
             in_w = min(255.0, max(252.0, (info.p99 + 0.02) * 255.0))
         b_scaled = round(_scale_val(in_b, s, 0.0), 1)
         w_scaled = round(_scale_val(in_w, s, 255.0), 1)
-        if b_scaled >= 3.0 or w_scaled < 254.0:
+        g_scaled = round(1.0 + (gamma_lvl - 1.0) * s, 3)
+        if b_scaled >= 3.0 or w_scaled < 254.0 or abs(g_scaled - 1.0) >= 0.01:
             adj["levels_curves"]["in_black"] = b_scaled
             adj["levels_curves"]["in_white"] = max(b_scaled + 20.0, w_scaled)
+            if abs(g_scaled - 1.0) >= 0.01:
+                adj["levels_curves"]["gamma"] = g_scaled
             changes.append(f"Levels {int(round(b_scaled))}–{int(round(adj['levels_curves']['in_white']))}")
 
     # ---- 4. Dynamic Range / Glare / Shadow-Highlight Recovery ----
@@ -1092,8 +1183,14 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         hl_prot = min(48.0, 8.0 + info.clip_hi * 200.0 + max(0.0, info.p95 - 0.82) * 110.0)
         if used_mode == "card_document":
             hl_prot = min(52.0, hl_prot + 6.0)
-    if info.p05 < 0.09 or (used_mode in ("portrait", "low_light", "card_document") and info.p25 < 0.26):
-        sh_prot = min(30.0, (0.24 - min(0.24, info.p25)) * 115.0)
+    if (info.p05 < 0.10 or info.backlit_score > 0.32
+            or (used_mode in ("portrait", "low_light", "card_document") and info.p25 < 0.26)):
+        # Targeted shadow fill: base on the low-tones envelope plus extra lift for
+        # genuinely backlit / high-DR scenes (bright highlight area + deep shadows).
+        # This replaces global Active D-Lighting expansion, which lifted the whole
+        # midtone range and caused the earlier over-bright look.
+        backlit_fill = max(0.0, info.backlit_score - 0.28) * 42.0
+        sh_prot = min(36.0, (0.25 - min(0.25, info.p25)) * 115.0 + backlit_fill)
         if used_mode == "card_document":
             sh_prot = min(16.0, sh_prot)  # keep black text ink crisp!
         elif used_mode == "low_light":
@@ -1218,6 +1315,13 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         # Gentle colour lift only for genuinely muted frames. The old +18 boost
         # made ordinary scenes and low-light chroma look garish and blotchy.
         sat = max(0.0, min(6.0, (0.30 - info.mean_sat) * 26.0))
+
+    # RawTherapee-style contrast/saturation coupling: restoring contrast on a
+    # low-contrast frame makes colours read a little richer; modest only so
+    # hazy landscapes/skin don't turn garish. Skip hardware/card/low-light/portrait.
+    if (auto_levels_gain > 1.02 and not hardware_mode
+            and used_mode not in ("card_document", "low_light", "portrait")):
+        sat = float(min(10.0, sat + (auto_levels_gain - 1.0) * 18.0))
 
     # Monochrome images don't benefit from saturation boosts (and skin detection
     # is colour-based so portrait mode isn't selected here).

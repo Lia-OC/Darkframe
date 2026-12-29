@@ -18,7 +18,7 @@ darkframe/                 the application (Python 3.11, PySide6, rawpy/LibRaw)
   ui/                   main window, thumbnail grid, viewer, edit palette, dialogs
 docs/                   architecture, algorithms, research and QA notes
 tools/                  benchmark, parity-check, calibration and Windows build scripts
-tests/                  283 tests with qa/sample_images (engine, colour/ICC, improvements incl. optional torch/torch-CPU parity, no-network guard, review regressions, extended ops/IO/model/UI coverage, UI workflows); pure unit tests run without samples
+tests/                  284 tests with qa/sample_images (engine, colour/ICC, improvements incl. optional torch/torch-CPU parity, no-network guard, review regressions, extended ops/IO/model/UI coverage, UI workflows); pure unit tests run without samples
 qa/                     QA screenshots + sample images used by tests
 ```
 
@@ -133,6 +133,8 @@ is sent off the machine. See
 
 **Undo Auto-Edit** — a dedicated **Undo Auto-Edit** button in the Auto-Edit (Smart Enhance) section appears below Batch Auto-Edit. It is enabled while the current image still matches an applied Auto-Edit result (including after closing and reopening the app, because the undo record is persisted). Clicking it restores the exact adjustments from before Auto-Edit; if Auto-Edit created the XMP sidecar it is removed completely, and if a sidecar/rating/label/manual edits existed beforehand the previous sidecar and adjustments are restored. Manual adjustments after Auto-Edit disable the button (use Undo/Ctrl+Z for those steps). Works for single and batch Auto-Edit results; the panel confirms whether the sidecar was removed or the previous state restored.
 
+**Auto-Edit research improvements (pass 15)** — Auto Levels now restores contrast on genuinely low-contrast/hazy frames using a 0.2 % black/white tail clipping budget, a bounded 1.30× range expansion and gamma compensation that keeps the median steady (inspired by RawTherapee/darktable Auto Levels and AutoLevels low-contrast handling), with modest contrast/saturation coupling. Backlit/high-DR frames get targeted **Shadow Lift** based on the backlit score (with black-point cleanup skipped so it cannot cancel the fill) while Highlight Protection keeps bright areas from clipping. White balance keeps its Shades-of-Gray + neutral-patch estimator and adds a first-order **Gray-Edge** cross-check that damps strong casts when the estimators disagree. A slightly wider 0.11 EV deadband and 0.42 targets for naturally lit scenes keep exposure stable. Details and sources: [`docs/research/rd-pass-15.md`](docs/research/rd-pass-15.md).
+
 **Auto-Edit exposure protection** — Auto-Edit preserves a well-balanced exposure instead of pushing every frame to a bright mid-grey. It uses a deadband plus a highlight-headroom cap on positive EV (derived from p95/p99 and clipped-highlight fraction), keeps low-light/night scenes dark, does **not** stack Active D-Lighting, applies only gentle black-point cleanup (never a forced white-point stretch), and softens contrast/clarity on high-key frames with Highlight Protection. This prevents the over-bright/blown-out look seen with the earlier recipe while retaining the scene-aware WB, clarity, text USM, NR and geometry fixes — see [`docs/research/rd-pass-13.md`](docs/research/rd-pass-13.md).
 
 **Auto-Edit scene intelligence (manual, in the Auto-Edit tab)** — analyzes the rendered image for exposure,
@@ -219,7 +221,7 @@ cargo install --locked ticoraw-cli
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe -m pytest -q
-# 283 tests with sample corpus; pure unit tests run without samples (GPU parity tests run when a GPU backend is available)
+# 284 tests with sample corpus; pure unit tests run without samples (GPU parity tests run when a GPU backend is available)
 ```
 
 ## ## Keyboard shortcuts
