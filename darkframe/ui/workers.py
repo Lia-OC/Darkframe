@@ -423,6 +423,65 @@ class MergeStackWorker(QThread):
             self.doneOk.emit("", str(e))
 
 
+AUTO_EDIT_MAX_SIDE = 1200
+
+
+def _auto_edit_geometry(adj: dict):
+    """Return (geometry-only default adj, has_geometry) for a proposal baseline."""
+    geom = (adj.get("geometry") if isinstance(adj, dict) else None) or {}
+    try:
+        rot = int(geom.get("rotation", 0)) % 360
+    except Exception:
+        rot = 0
+    has_geom = not (
+        rot == 0 and not geom.get("flip_h") and not geom.get("flip_v")
+        and geom.get("crop") is None
+        and abs(float(geom.get("straighten", 0.0) or 0.0)) < 1e-4
+        and abs(float(geom.get("perspective_h", 0.0) or 0.0)) < 1e-4
+        and abs(float(geom.get("perspective_v", 0.0) or 0.0)) < 1e-4
+    )
+    geom_adj = A.default_adjustments()
+    g = geom_adj["geometry"]
+    g["rotation"] = rot
+    g["flip_h"] = bool(geom.get("flip_h", False))
+    g["flip_v"] = bool(geom.get("flip_v", False))
+    g["include_no_data"] = bool(geom.get("include_no_data", False))
+    g["crop"] = copy.deepcopy(geom.get("crop"))
+    g["straighten"] = float(geom.get("straighten", 0.0) or 0.0)
+    g["perspective_h"] = float(geom.get("perspective_h", 0.0) or 0.0)
+    g["perspective_v"] = float(geom.get("perspective_v", 0.0) or 0.0)
+    if geom.get("aspect") is not None:
+        g["aspect"] = geom.get("aspect")
+    if geom.get("custom_aspect") is not None:
+        g["custom_aspect"] = copy.deepcopy(geom.get("custom_aspect"))
+    return geom_adj, has_geom
+
+
+def _auto_edit_baseline(path: str, base_adj: dict, max_side: int = AUTO_EDIT_MAX_SIDE):
+    """Shared single/batch baseline: developed image + geometry, never the JPEG preview.
+
+    Analysing the embedded camera preview while the applied result is rendered
+    from the RAW made Auto-Edit recipes and renders disagree (RAW preview has a
+    different tone curve, WB floor and blacks).  Both workers now use the same
+    developed baseline and max_side so single/batch proposals agree.
+    """
+    geom_adj, has_geom = _auto_edit_geometry(base_adj)
+    try:
+        img = load_image(path, max_side=max_side)
+        base_rgb = pipeline.develop(img, geom_adj if has_geom else None)
+        meta = img.meta
+    except Exception:
+        # Optional RAW decoders (e.g. HE/HE* NEF without ticoraw) may still have
+        # a usable embedded preview; fall back to it rather than failing the
+        # whole Auto-Edit action.
+        orig = load_embedded_preview(path, max_side=max_side)
+        if orig is None:
+            raise
+        base_rgb = pipeline.develop(orig, geom_adj if has_geom else None)
+        meta = orig.meta
+    return base_rgb, meta, has_geom
+
+
 class SingleAutoEditWorker(QThread):
     """Compute one Smart Auto-Edit proposal off the UI thread."""
 
@@ -431,7 +490,7 @@ class SingleAutoEditWorker(QThread):
     def __init__(self, request_gen: int, path: str, adj: dict, meta: dict,
                  mode: str = "auto", strength: float = AE.DEFAULT_STRENGTH,
                  include_straighten: bool = False, include_card_crop: bool = False,
-                 max_side: int = 1400, parent=None,
+                 max_side: int = AUTO_EDIT_MAX_SIDE, parent=None,
                  ai_denoise: bool = False, ai_model: str = "nafnet"):
         super().__init__(parent)
         self.request_gen = int(request_gen)
@@ -451,46 +510,21 @@ class SingleAutoEditWorker(QThread):
         err = ""
         try:
             adj = A.normalize(self.adj)
-            geom = adj.get("geometry") or {}
-            try:
-                rot = int(geom.get("rotation", 0)) % 360
-            except Exception:
-                rot = 0
-            geom_empty = (
-                rot == 0 and not geom.get("flip_h") and not geom.get("flip_v")
-                and geom.get("crop") is None
-                and abs(float(geom.get("straighten", 0.0) or 0.0)) < 1e-4
-                and abs(float(geom.get("perspective_h", 0.0) or 0.0)) < 1e-4
-                and abs(float(geom.get("perspective_v", 0.0) or 0.0)) < 1e-4
-            )
-            baseline = None
-            ext = os.path.splitext(self.path)[1].lower()
-            if ext in RAW_EXTS and geom_empty:
-                orig = load_embedded_preview(self.path, max_side=self.max_side)
-                if orig is not None:
-                    baseline = orig.rgb
-            if baseline is None:
-                img = load_image(self.path, max_side=self.max_side)
-                geom_adj = A.default_adjustments()
-                geom_adj["geometry"]["rotation"] = rot
-                geom_adj["geometry"]["flip_h"] = bool(geom.get("flip_h", False))
-                geom_adj["geometry"]["flip_v"] = bool(geom.get("flip_v", False))
-                geom_adj["geometry"]["include_no_data"] = bool(geom.get("include_no_data", False))
-                geom_adj["geometry"]["crop"] = copy.deepcopy(geom.get("crop"))
-                geom_adj["geometry"]["straighten"] = float(geom.get("straighten", 0.0) or 0.0)
-                geom_adj["geometry"]["perspective_h"] = float(geom.get("perspective_h", 0.0) or 0.0)
-                geom_adj["geometry"]["perspective_v"] = float(geom.get("perspective_v", 0.0) or 0.0)
-                baseline = pipeline.develop(img, geom_adj)
+            baseline, img_meta, has_geom = _auto_edit_baseline(
+                self.path, adj, max_side=self.max_side)
+            meta = dict(img_meta or {})
+            meta.update(self.meta or {})
             prop = AE.propose_edits(
                 baseline,
                 mode=self.mode,
                 strength=self.strength,
                 include_straighten=self.include_straighten,
-                meta=self.meta,
+                meta=meta,
                 base_adj=adj,
                 include_card_crop=self.include_card_crop,
                 ai_denoise=self.ai_denoise,
                 ai_model=self.ai_model,
+                geometry_applied=has_geom,
             )
         except Exception as e:  # noqa: BLE001
             err = f"{type(e).__name__}: {e}"
@@ -510,7 +544,8 @@ class BatchAutoEditWorker(QThread):
     def __init__(self, paths: list[str], catalog_path: str, mode: str = "auto",
                  strength: float = AE.DEFAULT_STRENGTH, include_straighten: bool = False,
                  include_card_crop: bool = False, parent=None,
-                 ai_denoise: bool = False, ai_model: str = "nafnet"):
+                 ai_denoise: bool = False, ai_model: str = "nafnet",
+                 max_side: int = AUTO_EDIT_MAX_SIDE):
         super().__init__(parent)
         self.paths = list(paths)
         self.catalog_path = catalog_path
@@ -520,6 +555,7 @@ class BatchAutoEditWorker(QThread):
         self.include_card_crop = bool(include_card_crop)
         self.ai_denoise = bool(ai_denoise)
         self.ai_model = str(ai_model or "nafnet")
+        self.max_side = int(max_side)
         self._cancel = False
 
     def cancel(self):
@@ -545,18 +581,20 @@ class BatchAutoEditWorker(QThread):
                         base_adj = side.get("adjustments") or A.default_adjustments()
                     else:
                         base_adj = A.default_adjustments()
-                    img = load_image(p, max_side=1200)
-                    base_rgb = pipeline.develop(img, None)
+                    base_adj = A.normalize(base_adj)
+                    base_rgb, img_meta, has_geom = _auto_edit_baseline(
+                        p, base_adj, max_side=self.max_side)
                     prop = AE.propose_edits(
                         base_rgb,
                         mode=self.mode,
                         strength=self.strength,
                         include_straighten=self.include_straighten,
-                        meta=img.meta,
+                        meta=img_meta,
                         base_adj=base_adj,
                         include_card_crop=self.include_card_crop,
                         ai_denoise=self.ai_denoise,
                         ai_model=self.ai_model,
+                        geometry_applied=has_geom,
                     )
                     new_adj = A.normalize(prop.adjustments)
                     # Preserve rating/label/protected from the sidecar first (it is

@@ -10,7 +10,7 @@ decision.
 | Directory | Contents |
 | --- | --- |
 | `docs/research/` | Literature reviews, technique evaluations, research backlog |
-| `docs/research/*.md` | One topic per file: demosaicing, highlights, denoising, sharpening, tone/colour, performance, GPU acceleration, per-pass QA notes (`rd-pass-4.md` … `rd-pass-12.md`) |
+| `docs/research/*.md` | One topic per file: demosaicing, highlights, denoising, sharpening, tone/colour, performance, GPU acceleration, per-pass QA notes (`rd-pass-4.md` … `rd-pass-16.md`) |
 | `docs/algorithms/` | Implemented algorithms with their mathematics and tuning constants |
 | `docs/architecture/` | Pipeline/caching/memory architecture notes |
 | `docs/performance/` | Benchmark methodology and baseline numbers |

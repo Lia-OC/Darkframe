@@ -4810,7 +4810,7 @@ class MainWindow(QMainWindow):
             mode=mode, strength=strength,
             include_straighten=include_straighten,
             include_card_crop=self.auto_panel.auto_crop_card_enabled(),
-            max_side=min(int(getattr(self.service, "max_side", 1600) or 1600), 1400),
+            max_side=min(int(getattr(self.service, "max_side", 1600) or 1600), 1200),
             parent=self,
             ai_denoise=bool(ai_denoise),
             ai_model=str(ai_model or "nafnet"),

@@ -76,6 +76,16 @@ class ImageAnalysis:
     outdoor_detected: bool = False   # outdoor (landscape / nature / urban) cue
     p002: float = 0.0                # 0.2 % black tail (Auto Levels clipping budget)
     p998: float = 1.0                # 99.8 % white tail (Auto Levels clipping budget)
+    p999: float = 1.0                # 99.9 % luma tail (spatial weighting)
+    clip_luma: float = 0.0           # fraction of luma >= 0.985 (true blown highlights)
+    clip_all: float = 0.0            # fraction of all three channels >= 0.985
+    mxp95: float = 1.0               # 95 % max-RGB-channel tail (per-channel headroom)
+    mxp99: float = 1.0
+    mxp998: float = 1.0
+    mxp999: float = 1.0
+    center_luma: float = 0.0         # median luma inside the central subject ellipse
+    subject_luma: float = 0.0        # median luma of dominant subject ROI (card/skin/centre)
+    subject_p95: float = 0.0         # p95 luma inside the subject ROI
 
 
 @dataclass
@@ -98,12 +108,19 @@ class AutoEditProposal:
 def _downsample_for_analysis(rgb: np.ndarray, max_side: int = 720) -> np.ndarray:
     h, w = rgb.shape[:2]
     longest = max(h, w)
-    src = np.clip(np.asarray(rgb, dtype=np.float32), 0.0, 1.0)
+    # Resize first and clip only the (much smaller) working buffer: clipping a
+    # full 24 MP float32 array first doubled peak memory during Auto-Edit.
+    src = np.asarray(rgb)
+    if src.dtype != np.float32:
+        src = src.astype(np.float32)
     if longest > max_side:
         scale = max_side / float(longest)
         nw = max(32, int(round(w * scale)))
         nh = max(32, int(round(h * scale)))
         src = cv2.resize(src, (nw, nh), interpolation=cv2.INTER_AREA)
+        src = np.clip(np.nan_to_num(src, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    else:
+        src = np.clip(np.nan_to_num(src, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
     return np.ascontiguousarray(src, dtype=np.float32)
 
 
@@ -191,10 +208,10 @@ def _hardware_evidence(edge_density: float, dense_blocks: float, line_density: f
     score = 0.0
     # 1) Very dense fine straight-edged structure across the frame (motherboards,
     #    case interiors): edge density ~5x higher than a card/slab photo.
-    if edge_density >= 0.060 and line_density >= 40.0 and long_lines >= 6:
+    if edge_density >= 0.060 and line_density >= 40.0 and long_lines >= 4:
         score += 0.60
     # 2) Dense micro-contrast plus many long straight edges (liquid coolers, metal).
-    if dense_blocks >= 0.45 and line_density >= 25.0 and long_lines >= 4:
+    if dense_blocks >= 0.45 and line_density >= 22.0 and long_lines >= 3:
         score += 0.55
     # 3) Smooth dark metal with colourful accents and long hard edges (GPUs).
     if (dense_blocks >= 0.55 and long_lines >= 8
@@ -481,7 +498,7 @@ def _detect_card_and_text(gray_u8: np.ndarray) -> tuple[
             ink_frac = float((bw > 0).mean())
             text_ok = (ink_frac >= 0.012
                        and ((med_area >= 8.0 and areas_c.size >= 8)
-                            or (areas_c.size >= 80 and med_area >= 3.0)))
+                            or (areas_c.size >= 80 and med_area >= 2.0)))
         else:
             text_ok = False
         if not text_ok:
@@ -543,10 +560,14 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
     gray_u8 = np.clip(gray_f + 0.5, 0, 255).astype(np.uint8)
 
     # 1. Exposure & dynamic range
-    pcts = np.percentile(l, [0.2, 1, 5, 25, 50, 75, 95, 99, 99.8])
-    p002, p01, p05, p25, p50, p75, p95, p99, p998 = [float(v) for v in pcts]
+    pcts = np.percentile(l, [0.2, 1, 5, 25, 50, 75, 95, 99, 99.8, 99.9])
+    p002, p01, p05, p25, p50, p75, p95, p99, p998, p999 = [float(v) for v in pcts]
+    _mx = small.max(axis=2)
+    mxp95, mxp99, mxp998, mxp999 = [float(v) for v in np.percentile(_mx, [95, 99, 99.8, 99.9])]
     mean_l = float(l.mean())
-    clip_hi = float((small.max(axis=2) >= 0.985).mean())
+    clip_hi = float((_mx >= 0.985).mean())
+    clip_luma = float((l >= 0.985).mean())
+    clip_all = float((small.min(axis=2) >= 0.985).mean())
     clip_lo = float((l <= 0.02).mean())
     dyn_span = max(0.0, p99 - p01)
     dark_frac = float((l < 0.20).mean())
@@ -704,8 +725,9 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
     #    vegetation.  Neutral white paper/snow/studio backdrops are excluded by
     #    the hue/blue-dominance test above.
     sky_outdoor_cue = bool(
-        sky_soft_frac >= 0.16
-        and (sky_smooth_frac >= 0.08 or fol_frac >= 0.05)
+        (sky_soft_frac >= 0.18 and sky_smooth_frac >= 0.08)
+        or (sky_soft_frac >= 0.16 and sky_smooth_frac >= 0.12)
+        or (sky_soft_frac >= 0.16 and fol_frac >= 0.05)
     )
     legacy_landscape_cue = bool(
         (sky_frac >= 0.18 and fol_frac >= 0.12)
@@ -714,6 +736,10 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
     )
     outdoor_cue = bool(natural_foliage_cue or urban_outdoor_cue
                        or sky_outdoor_cue or legacy_landscape_cue)
+    if outdoor_cue and mean_l < 0.16 and sat_frac >= 0.50 and clip_hi >= 0.08:
+        # Near-black LED/neon close-ups with clipped saturated colour can
+        # imitate a sky gradient; let low-light/product handling take them.
+        outdoor_cue = False
     landscape_cue = outdoor_cue
     hardware_evidence = _hardware_evidence(
         edge_density, dense_blocks, line_density, long_lines,
@@ -774,6 +800,33 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
     if card_frame and card_rect is not None:
         p50 = float(0.65 * card_roi_p50 + 0.35 * p50)
 
+    # Subject-aware metering: central ellipse plus card/skin ROI luma.  Drives
+    # exposure headroom and backlit shadow fill so a bright background does
+    # not starve a dark subject of lift.
+    cyy, cxx = np.ogrid[:h, :w]
+    ell = (((cxx - (w - 1) * 0.5) / max(w * 0.30, 1.0)) ** 2
+           + ((cyy - (h - 1) * 0.5) / max(h * 0.36, 1.0)) ** 2) <= 1.0
+    if int(ell.sum()) >= 64:
+        ell_l = l[ell]
+        center_luma = float(np.median(ell_l))
+        subject_p95 = float(np.percentile(ell_l, 95))
+    else:
+        center_luma = p50
+        subject_p95 = p95
+    subject_luma = center_luma
+    if card_frame and card_rect is not None:
+        rx, ry, rw, rh = card_rect
+        card_l = l[max(0, ry):min(h, ry + rh), max(0, rx):min(w, rx + rw)]
+        if card_l.size >= 64:
+            subject_luma = float(np.median(card_l))
+            subject_p95 = float(np.percentile(card_l, 95))
+    elif coherent_skin and int(skin_mask.sum()) >= 64:
+        skin_l = l[y0:y1, x0:x1][skin_mask]
+        skin_med = float(np.median(skin_l))
+        if skin_med < center_luma - 0.02:
+            subject_luma = skin_med
+            subject_p95 = float(np.percentile(skin_l, 95))
+
     # 7. Scene classification
     bright_flat_card = (
         not hardware
@@ -783,7 +836,7 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
         and text_density >= 0.20
         and mean_sat <= 0.30
         and p50 >= 0.42
-        and hue_entropy <= 4.4
+        and hue_entropy <= 4.6
     )
     card_scene = (
         (card_frame and (text_density >= 0.22
@@ -802,7 +855,11 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
     # outdoors; warm autumn foliage / city sculptures pass the colour skin mask
     # but are textured and not face-shaped, so they must not steal outdoor shots.
     strong_portrait = bool(
-        coherent_skin and (single_face or skin_texture <= 14.0 or skin_frac >= 0.30)
+        coherent_skin and (single_face or skin_frac >= 0.30
+                           or (skin_texture <= 14.0 and edge_density < 0.09))
+        # Foliage-dominated frames (autumn trees) can form a compact warm
+        # 'face-shaped' blob; real skin is smoother than sunlit leaves.
+        and not (fol_frac >= 0.20 and sky_frac < 0.05 and skin_texture > 13.5)
     )
     if card_scene:
         scene = "card_document"
@@ -825,7 +882,10 @@ def analyze_image(rgb: np.ndarray, meta: dict | None = None) -> ImageAnalysis:
     return ImageAnalysis(
         mean_luma=mean_l, median_luma=p50,
         p01=p01, p05=p05, p25=p25, p75=p75, p95=p95, p99=p99,
-        p002=p002, p998=p998,
+        p002=p002, p998=p998, p999=p999,
+        clip_luma=clip_luma, clip_all=clip_all,
+        mxp95=mxp95, mxp99=mxp99, mxp998=mxp998, mxp999=mxp999,
+        center_luma=center_luma, subject_luma=subject_luma, subject_p95=subject_p95,
         clip_hi=clip_hi, clip_lo=clip_lo, dynamic_span=dyn_span, backlit_score=backlit,
         wb_rb_log2=wb_rb, wb_gm_log2=wb_gm, wb_confidence=wb_conf,
         mean_sat=mean_sat, p90_sat=p90_sat,
@@ -899,12 +959,39 @@ def _map_card_crop_through_warp(rgb: np.ndarray, card_crop, geom: dict,
             round(max(0.05, nx1 - nx0), 4), round(max(0.05, ny1 - ny0), 4))
 
 
+def _tail_fraction_mx(info: ImageAnalysis, y: float) -> float:
+    """Fraction of pixels whose max RGB channel is at/above display value `y`."""
+    xs = [info.p75, info.mxp95, info.mxp99, info.mxp998, info.mxp999]
+    fs = [25.0, 5.0, 1.0, 0.2, 0.1]
+    for i in range(len(xs) - 1):
+        x0, x1 = xs[i], xs[i + 1]
+        f0, f1 = fs[i], fs[i + 1]
+        if x1 < x0:
+            x0, x1, f0, f1 = x1, x0, f1, f0
+        if y <= x1:
+            if x1 - x0 < 1e-6:
+                return float(min(f0, f1)) / 100.0
+            t = max(0.0, min(1.0, (y - x0) / (x1 - x0)))
+            return float(f0 + (f1 - f0) * t) / 100.0
+    return 0.0
+
+
+def _predicted_clip_fraction(info: ImageAnalysis, ev: float) -> float:
+    """Estimate any-channel clipped fraction after a linear-light gain of +`ev` stops."""
+    lin_985 = ((0.985 + 0.055) / 1.055) ** 2.4
+    lin_thr = lin_985 * (2.0 ** (-float(ev)))
+    y_thr = ((1.055 * (lin_thr ** (1.0 / 2.4)) - 0.055) if lin_thr > 0.0031308
+             else (12.92 * lin_thr))
+    return _tail_fraction_mx(info, float(y_thr))
+
+
 def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT_STRENGTH,
                   include_straighten: bool = False, meta: dict | None = None,
                   base_adj: dict | None = None,
                   include_card_crop: bool = False,
                   ai_denoise: bool = False,
-                  ai_model: str = "nafnet") -> AutoEditProposal:
+                  ai_model: str = "nafnet",
+                  geometry_applied: bool = False) -> AutoEditProposal:
     """Inspect `rgb` and propose a complete, non-destructive Darkframe adjustment tree.
 
     Preserves user geometry (rotation/crop), retouch spots/control points, and lens
@@ -921,6 +1008,18 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
     if not math.isfinite(strength_f):
         strength_f = DEFAULT_STRENGTH
     s = float(np.clip(strength_f, 0.0, 100.0)) / 100.0
+    if s <= 0.0:
+        zero_adj = (A.normalize(copy.deepcopy(base_adj)) if base_adj is not None
+                    else A.normalize(A.default_adjustments()))
+        return AutoEditProposal(
+            detected_scene=info.detected_scene,
+            used_mode=used_mode,
+            strength=0.0,
+            analysis=info,
+            findings=[f"Scene: {MODE_LABELS.get(used_mode, used_mode)}"],
+            changes_summary=["Auto-Edit strength 0% — no changes applied"],
+            adjustments=zero_adj,
+        )
 
     # Start clean from defaults while preserving user's framing/retouch/lens settings
     adj = A.default_adjustments()
@@ -963,7 +1062,7 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         findings.append("Underexposed midtones")
     elif info.median_luma > 0.66:
         findings.append("Bright / slightly overexposed midtones")
-    if info.clip_hi > 0.03:
+    if info.clip_luma > 0.03:
         findings.append("Bright glare / highlight clipping detected")
     if info.backlit_score > 0.35:
         findings.append("High dynamic range (deep shadows + bright highlights)")
@@ -993,6 +1092,12 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         "general": 0.42,
     }[used_mode]
     cur_mid = max(0.06, info.median_luma * 0.65 + info.mean_luma * 0.35)
+    if (info.backlit_score > 0.20 and info.subject_luma > 0.0
+            and info.subject_luma < info.mean_luma - 0.05):
+        # Backlit: meter the subject zone instead of letting the bright
+        # background drag the exposure down.
+        cur_mid = max(0.06, info.median_luma * 0.45 + info.mean_luma * 0.25
+                      + info.subject_luma * 0.30)
     ev_gain = {
         "card_document": 0.32,
         "portrait": 0.38,
@@ -1002,22 +1107,44 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         "macro_product": 0.34,
         "general": 0.36,
     }[used_mode]
+    # High-key detection: bright snow / fog / white-studio frames whose p95
+    # sits below the old 0.85 threshold were previously darkened toward
+    # mid-grey.  Include the high-key cluster (median > 0.65, p95 > 0.78).
+    high_key = bool(used_mode != "low_light" and info.clip_luma < 0.01 and (
+        info.p95 > 0.85 or (info.median_luma > 0.65 and info.p95 > 0.78)))
+    span_tail = max(0.0, info.p998 - info.p002)
+    protect_shadows = bool(
+        info.backlit_score > 0.32
+        or (used_mode == "portrait" and info.p25 < 0.26 and info.median_luma < 0.30))
+    low_contrast_ok = bool(span_tail < 0.68 and info.clip_hi <= 0.005
+                           and info.clip_lo <= 0.03 and not high_key
+                           and not protect_shadows)
+    clip_guard = max(info.clip_luma, info.clip_hi * 0.35)
+    low_key_outdoor = bool(used_mode in ("landscape", "outdoor_urban")
+                           and (info.clip_lo > 0.05 or info.median_luma < 0.26))
     raw_ev = 0.0 if flat_image else math.log2(target_mid / cur_mid) * ev_gain
     if raw_ev > 0:
         # Highlight-aware headroom: positive EV is capped by where the image's
         # bright tones already sit. Previously only clipping was checked, so a
         # frame with p95 ~0.85 could receive +0.3 EV and gain several % of newly
         # clipped whites; it now gets only a token lift.
-        max_safe_ev = max(0.0, (0.82 - info.p95) * 1.4)
-        if info.p99 >= 0.92:
+        _subj_headroom = bool(
+            info.backlit_score > 0.30 and info.subject_luma > 0.0
+            and (info.card_rect_found or info.skin_fraction >= 0.09)
+            and info.subject_luma < info.mean_luma - 0.04
+            and info.subject_p95 < info.p95 - 0.05)
+        _cap_p95 = info.subject_p95 if _subj_headroom else info.p95
+        max_safe_ev = max(0.0, (0.82 - _cap_p95) * 1.4)
+        if not _subj_headroom:
+            if info.p99 >= 0.92:
+                max_safe_ev = 0.0
+            elif info.p99 >= 0.86:
+                max_safe_ev = min(max_safe_ev, max(0.0, (0.985 - info.p99) * 6.0))
+        if clip_guard >= 0.020:
             max_safe_ev = 0.0
-        elif info.p99 >= 0.86:
-            max_safe_ev = min(max_safe_ev, max(0.0, (0.985 - info.p99) * 6.0))
-        if info.clip_hi >= 0.020:
-            max_safe_ev = 0.0
-        elif info.clip_hi >= 0.010:
+        elif clip_guard >= 0.010:
             max_safe_ev = min(max_safe_ev, 0.04)
-        elif info.clip_hi >= 0.004:
+        elif clip_guard >= 0.004:
             max_safe_ev = min(max_safe_ev, 0.10)
         # Per-mode headroom: keep dark scenes atmospheric instead of turning night
         # into day, and keep hardware/detail shots from washing out.
@@ -1031,6 +1158,26 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
             "card_document": 0.30,
         }[used_mode]
         raw_ev = min(raw_ev, max_safe_ev, mode_lift, 0.75)
+        if used_mode == "macro_product" and info.hardware_detected:
+            # Hardware is about accurate rendition; don't aggressively lift a
+            # screenshot/dark product shot into clipping.
+            raw_ev = min(raw_ev, 0.05)
+        if low_key_outdoor:
+            raw_ev = min(raw_ev, 0.05)
+        # Predicted-clip budget: the lift may newly clip at most ~0.2 % of
+        # pixels (any channel, from the max-channel tails), so the 99-99.9 %
+        # tail cannot slip into clipping when the p95/p99 gates look safe.
+        if raw_ev > 0.0:
+            _budget = info.clip_hi + 0.002
+            if _predicted_clip_fraction(info, raw_ev) > _budget:
+                _lo, _hi = 0.0, raw_ev
+                for _ in range(16):
+                    _mid = 0.5 * (_lo + _hi)
+                    if _predicted_clip_fraction(info, _mid) > _budget:
+                        _hi = _mid
+                    else:
+                        _lo = _mid
+                raw_ev = _lo
     else:
         raw_ev = max(raw_ev, -0.75)
         # Hardware is about accurate rendition: don't darken a motherboard/PC shot
@@ -1040,14 +1187,19 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
             raw_ev = max(raw_ev, -0.05)
         # High-key scenes (snow, white studio/bright paper) with no clipping are
         # already correctly exposed — don't drag them down toward mid-grey.
-        if used_mode != "low_light" and info.p95 > 0.85 and info.clip_hi < 0.01:
+        if high_key and used_mode != "card_document":
             raw_ev = 0.0
         if used_mode == "card_document" and info.median_luma > 0.75:
             raw_ev = max(raw_ev, -0.12)
+    # Expanding a pale low-contrast frame already restores perceived contrast;
+    # stacking negative EV on top over-darkened hazy skies and white cards.
+    if low_contrast_ok and raw_ev < 0.0:
+        raw_ev = 0.0
     # Deadband: avoid visibly moving exposure for frames already in a natural range.
     if abs(raw_ev) < 0.11:
         raw_ev = 0.0
     ev = round(_scale_val(raw_ev, s), 2)
+    ev_applied = ev if abs(ev) >= 0.05 else 0.0
     if abs(ev) >= 0.05:
         adj["exposure"]["ev"] = ev
         changes.append(f"Exposure {ev:+.2f} EV")
@@ -1102,33 +1254,48 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
     # of forcing in_white to 238-240 on every normal image (blow-out). High-key
     # and clipped frames only get gentle black-point cleanup.
     auto_levels_gain = 1.0
-    span_tail = max(0.0, info.p998 - info.p002)
-    low_contrast_ok = bool(span_tail < 0.68 and info.clip_hi <= 0.005 and info.clip_lo <= 0.03)
-    levels_allowed = bool((not flat_image) and used_mode != "low_light"
-                          and (abs(ev) < 0.09 or (low_contrast_ok and abs(ev) < 0.25)))
+    lvl_hl_eff = 0.0   # predicted max-channel p95 after Auto Levels gain/gamma
+    # Gate on the unscaled raw EV so moving Strength up never makes the Auto
+    # Levels block drop out (old non-monotonic 90% -> 100% discontinuity).
+    levels_allowed = bool(
+        (not flat_image) and used_mode != "low_light"
+        and ((low_contrast_ok and abs(raw_ev) < 0.35)
+             or ((not low_contrast_ok) and abs(raw_ev) < 0.12)))
     normal_levels_ok = bool((info.dynamic_span < 0.88 or used_mode == "card_document")
                             and (info.p01 < 0.30 or used_mode == "card_document"))
     if levels_allowed and (low_contrast_ok or normal_levels_ok):
-        # Bright/high-key scenes (snow/fog/white studio) often have p01 >> 0.3;
-        # black-point stretching there just crushes whites/greys, so skip it
-        # unless low-contrast expansion is explicitly allowed.
-        if used_mode == "card_document":
-            in_b = max(0.0, min(14.0, (info.p01 - 0.01) * 255.0 * 0.70))
+        # Gentle black-point cleanup only when the frame actually has a dark
+        # floor; high-key / backlit / preview-lifted frames keep their blacks.
+        if high_key or protect_shadows or info.p01 >= 0.10:
+            in_b = 0.0
+        elif used_mode == "card_document":
+            in_b = max(0.0, min(8.0, (info.p01 - 0.01) * 255.0 * 0.70))
         elif used_mode == "portrait":
-            in_b = max(0.0, min(8.0, (info.p01 - 0.015) * 255.0 * 0.30))
+            in_b = max(0.0, min(5.0, (info.p01 - 0.015) * 255.0 * 0.30))
         elif used_mode == "macro_product":
             # Hardware/PCB shots often have legitimate deep blacks; heavy black
             # point stretch crushes dark components and shifts their colour.
-            in_b = max(0.0, min(5.0, (info.p01 - 0.015) * 255.0 * 0.25))
+            in_b = max(0.0, min(4.0, (info.p01 - 0.015) * 255.0 * 0.25))
         else:
-            in_b = max(0.0, min(12.0, (info.p01 - 0.015) * 255.0 * 0.45))
-        # Backlit/high-DR scenes are about opening shadows, not crushing them:
-        # don't let black-point cleanup cancel the targeted Shadow Lift below.
-        if info.backlit_score > 0.32 or (used_mode == "portrait" and info.p25 < 0.26
-                                         and info.median_luma < 0.30):
-            in_b = 0.0
+            in_b = max(0.0, min(6.0, (info.p01 - 0.015) * 255.0 * 0.45))
         in_w = 255.0
         gamma_lvl = 1.0
+        tm = float(np.clip(info.median_luma, 0.06, 0.94))
+        if abs(ev_applied) > 1e-4:
+            # Account for exposure already applied before Levels so gamma
+            # compensation keeps the post-EV median where it should be.
+            _lin_m = (((tm + 0.055) / 1.055) ** 2.4) if tm > 0.04045 else (tm / 12.92)
+            _lin_m *= 2.0 ** float(ev_applied)
+            tm = (1.055 * (_lin_m ** (1.0 / 2.4)) - 0.055) if _lin_m > 0.0031308 else (12.92 * _lin_m)
+            tm = float(np.clip(tm, 0.06, 0.94))
+
+        def _median_gamma(ib: float, iw: float) -> float:
+            b01, w01 = ib / 255.0, iw / 255.0
+            p50n = (info.median_luma - b01) / max(w01 - b01, 1e-4)
+            if 0.02 < p50n < 0.98 and 0.02 < tm < 0.98:
+                return float(np.clip(math.log(p50n) / math.log(tm), 0.80, 1.50))
+            return 1.0
+
         if low_contrast_ok:
             target_span = {
                 "card_document": 0.70, "portrait": 0.68, "landscape": 0.74,
@@ -1138,29 +1305,53 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
             if gain_des > 1.03:
                 win = 1.0 / gain_des
                 slack = max(0.0, win - span_tail)
-                b_lvl = max(0.0, info.p002 - slack * 0.5)
+                # Properly clamped centred window: previous code clamped only
+                # w_lvl without moving b_lvl, so high-key frames exceeded the
+                # advertised 1.30x gain (effective 1.82x) and got crushed.
+                b_lvl = min(max(0.0, info.p002 - slack * 0.5),
+                            max(0.0, 1.0 - win))
                 w_lvl = min(1.0, b_lvl + win)
-                if w_lvl < info.p998:
-                    w_lvl = min(1.0, info.p998)
+                if w_lvl < info.p998 - 1e-6:
+                    w_lvl = min(1.0, info.p998 + 1e-3)
                     b_lvl = max(0.0, w_lvl - win)
-                p50n = (info.median_luma - b_lvl) / max(w_lvl - b_lvl, 1e-4)
-                tm = float(np.clip(info.median_luma, 0.06, 0.94))
-                if abs(ev) > 1e-4:
-                    # Account for exposure already applied before Levels so gamma
-                    # compensation keeps the post-EV median where it should be.
-                    _lin_m = (((tm + 0.055) / 1.055) ** 2.4) if tm > 0.04045 else (tm / 12.92)
-                    _lin_m *= 2.0 ** float(ev)
-                    tm = (1.055 * (_lin_m ** (1.0 / 2.4)) - 0.055) if _lin_m > 0.0031308 else (12.92 * _lin_m)
-                    tm = float(np.clip(tm, 0.06, 0.94))
-                if 0.02 < p50n < 0.98 and tm > 0.02:
-                    gamma_lvl = float(np.clip(math.log(p50n) / math.log(tm), 0.80, 1.26))
-                in_b = max(in_b, b_lvl * 255.0)
+                # Recompute gamma after moving the window so the median is
+                # preserved instead of drifting down on bright hazy frames.
+                in_b = b_lvl * 255.0
                 in_w = w_lvl * 255.0
-                auto_levels_gain = gain_des
-        elif info.p99 < 0.94 and info.clip_hi <= 0.005:
-            # Gentle white cleanup only when the image genuinely has no near-white
-            # tones; still capped at 252 (<=1.2 % stretch).
-            in_w = min(255.0, max(252.0, (info.p99 + 0.02) * 255.0))
+                gamma_lvl = _median_gamma(in_b, in_w)
+                # Highlight-headroom guard: the window is derived from LUMA
+                # tails but applied per RGB channel.  Raise the white point
+                # until max-channel p95 maps <=0.94 (contrast headroom) and
+                # max-channel p99.8 maps <=0.985 (0.2% any-channel budget),
+                # then re-solve gamma to keep the median.
+                for _ in range(3):
+                    changed_win = False
+                    for _tail, _cap in ((info.mxp95, 0.94), (info.mxp998, 0.985)):
+                        if _tail <= b_lvl + 1e-6:
+                            continue
+                        _y = ((_tail - b_lvl) / max(w_lvl - b_lvl, 1e-4)) ** (1.0 / max(gamma_lvl, 0.05))
+                        if _y <= _cap + 1e-4:
+                            continue
+                        _y_max = _cap ** gamma_lvl
+                        _w_req = b_lvl + (_tail - b_lvl) / max(_y_max, 1e-4)
+                        if _w_req > w_lvl + 1e-5:
+                            w_lvl = min(1.0, _w_req)
+                            in_w = w_lvl * 255.0
+                            gamma_lvl = _median_gamma(in_b, in_w)
+                            changed_win = True
+                    if not changed_win:
+                        break
+                lvl_hl_eff = float(np.clip(
+                    ((info.mxp95 - b_lvl) / max(w_lvl - b_lvl, 1e-4))
+                    ** (1.0 / max(gamma_lvl, 0.05)), 0.0, 1.0))
+                auto_levels_gain = min(gain_des, 1.0 / max(w_lvl - b_lvl, 1e-4))
+        else:
+            if info.p99 < 0.94 and info.clip_hi <= 0.005 and info.p998 >= 0.86:
+                # Gentle white cleanup only when the image genuinely has a
+                # near-white tone to anchor; still capped at 252 (<=1.2 % stretch).
+                in_w = min(255.0, max(252.0, (info.p99 + 0.02) * 255.0))
+            if in_b > 0.0 or in_w < 254.9:
+                gamma_lvl = _median_gamma(in_b, in_w)
         b_scaled = round(_scale_val(in_b, s, 0.0), 1)
         w_scaled = round(_scale_val(in_w, s, 255.0), 1)
         g_scaled = round(1.0 + (gamma_lvl - 1.0) * s, 3)
@@ -1179,10 +1370,25 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
     # changing the overall exposure.
     hl_prot = 0.0
     sh_prot = 0.0
-    if info.clip_hi > 0.012 or info.p95 > 0.84:
-        hl_prot = min(48.0, 8.0 + info.clip_hi * 200.0 + max(0.0, info.p95 - 0.82) * 110.0)
-        if used_mode == "card_document":
-            hl_prot = min(52.0, hl_prot + 6.0)
+    hardware_glare = bool(used_mode == "macro_product" and info.hardware_detected
+                          and info.mxp998 > 0.82)
+    if info.clip_luma > 0.004 or info.p95 > 0.84 or info.mxp998 > 0.93 or lvl_hl_eff > 0.86 or hardware_glare:
+        # Base highlight protection on true luma clipping and the near-white
+        # tail; a single saturated RGB channel (e.g. an LED/neon) is handled by
+        # the max-channel Auto Levels/EV guards.  Keep the bright-but-unclipped
+        # branch gentle so high-key cards don't lose their airy exposure.
+        if info.clip_luma > 0.004 or lvl_hl_eff > 0.86:
+            hl_prot = min(72.0, 8.0 + info.clip_luma * 1100.0
+                          + max(0.0, info.p99 - 0.90) * 90.0
+                          + max(0.0, info.p95 - 0.82) * 40.0
+                          + max(0.0, lvl_hl_eff - 0.86) * 180.0)
+        elif info.p95 > 0.84 or info.mxp998 > 0.93:
+            hl_prot = min(16.0, 4.0 + max(0.0, info.p95 - 0.84) * 60.0
+                          + max(0.0, info.mxp998 - 0.93) * 80.0)
+        if hardware_glare:
+            hl_prot = max(hl_prot, min(32.0, 8.0 + (info.mxp998 - 0.82) * 160.0))
+        if used_mode == "card_document" and hl_prot > 0.0:
+            hl_prot = min(76.0, hl_prot + 2.0)
     if (info.p05 < 0.10 or info.backlit_score > 0.32
             or (used_mode in ("portrait", "low_light", "card_document") and info.p25 < 0.26)):
         # Targeted shadow fill: base on the low-tones envelope plus extra lift for
@@ -1190,7 +1396,10 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         # This replaces global Active D-Lighting expansion, which lifted the whole
         # midtone range and caused the earlier over-bright look.
         backlit_fill = max(0.0, info.backlit_score - 0.28) * 42.0
-        sh_prot = min(36.0, (0.25 - min(0.25, info.p25)) * 115.0 + backlit_fill)
+        if (info.subject_luma > 0.0 and info.backlit_score > 0.28
+                and info.subject_luma < info.mean_luma - 0.04):
+            backlit_fill += float(np.clip((info.p95 - info.subject_luma) * 12.0, 0.0, 8.0))
+        sh_prot = min(40.0, (0.25 - min(0.25, info.p25)) * 115.0 + backlit_fill)
         if used_mode == "card_document":
             sh_prot = min(16.0, sh_prot)  # keep black text ink crisp!
         elif used_mode == "low_light":
@@ -1198,8 +1407,9 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         elif used_mode == "macro_product":
             # Dark PCB/case hardware: keep blacks black and colours clean.
             sh_prot = min(sh_prot * 0.45, 8.0)
-        # A bright frame (e.g. white-backed card) doesn't need its darks opened.
-        if info.median_luma > 0.62:
+        # A bright non-backlit frame doesn't need its darks opened, but a dark
+        # subject against a bright window does (pass-15 accidentally zeroed it).
+        if info.median_luma > 0.62 and info.backlit_score <= 0.32:
             sh_prot = 0.0
     # An EV lift already opens shadows; don't double-lift and wash the image out.
     if ev > 0.10:
@@ -1236,6 +1446,11 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
     softness = float(np.clip((72.0 - info.sharpness_score) / 45.0, 0.0, 1.0))
     noise_damp = float(np.clip(1.0 - info.noise_score / 105.0, 0.30, 1.0))
     hardware_mode = used_mode == "macro_product" and info.hardware_detected
+    # High-key / near-clipped scenes: ease contrast and clarity pushes so bright
+    # areas don't clip further.  Include the post-Auto-Levels max-channel tail.
+    hl_guard = float(np.clip(
+        1.0 - max(0.0, max(info.p95, lvl_hl_eff, min(info.mxp95, 0.94)) - 0.82) * 3.5,
+        0.35, 1.0))
 
     if used_mode == "card_document":
         # Card/text recipe: enough clarity/USM for legibility without 3–6x noise
@@ -1269,7 +1484,10 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         # Color Booster already adds saturation; keep PC saturation small so the
         # combined gain doesn't over-saturate landscapes.
         sat = max(0.0, min(5.0, (0.36 - info.mean_sat) * 22.0))
-        cb_val = round(_scale_val(7.0 if info.mean_sat < 0.32 else 3.0, s), 1)
+        cb_raw = 7.0 if info.mean_sat < 0.32 else 3.0
+        # Color Booster boosts value after Shadow/Highlight; ease it when the
+        # frame/highlights are already near clipping.
+        cb_val = round(min(10.0, _scale_val(cb_raw, s) * (0.55 + 0.45 * hl_guard)), 1)
         if cb_val >= 4.0:
             adj["color_booster"]["type"] = "nature"
             adj["color_booster"]["amount"] = cb_val
@@ -1322,6 +1540,22 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
     if (auto_levels_gain > 1.02 and not hardware_mode
             and used_mode not in ("card_document", "low_light", "portrait")):
         sat = float(min(10.0, sat + (auto_levels_gain - 1.0) * 18.0))
+    # Auto Levels already restores local/global contrast on low-contrast frames;
+    # don't stack the full Picture Control contrast push on top (it caused
+    # median drift and clipped highlights after the Levels stage).
+    if auto_levels_gain > 1.02:
+        contrast *= 1.0 - 0.30 * min(1.0, (auto_levels_gain - 1.0) / 0.30)
+    if low_key_outdoor:
+        # Dusk/night city frame: keep the mood and protect already-crushed blacks.
+        contrast *= 0.55
+        clarity *= 0.55
+        pc_sharp *= 0.75
+    if high_key:
+        # Snow/fog/white-studio: keep the airy exposure instead of pushing
+        # contrast/clarity into a mid-grey look or clipping the bright tail.
+        contrast *= 0.75
+        clarity *= 0.75
+        pc_sharp *= 0.85
 
     # Monochrome images don't benefit from saturation boosts (and skin detection
     # is colour-based so portrait mode isn't selected here).
@@ -1329,12 +1563,9 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         sat = 0.0
     if flat_image:
         contrast = clarity = sat = pc_sharp = pc_mid_sharp = 0.0
-    # High-key / near-clipped scenes: ease contrast and clarity pushes so bright
-    # areas don't clip further (the old fixed recipe clipped highlights even
-    # before exposure was considered).
-    hl_guard = float(np.clip(1.0 - max(0.0, info.p95 - 0.82) * 3.5, 0.35, 1.0))
     contrast *= hl_guard
     clarity *= (0.80 + 0.20 * hl_guard)
+    sat *= (0.70 + 0.30 * hl_guard)
     pc["contrast"] = round(_scale_val(contrast, s), 1)
     pc["clarity"] = round(_scale_val(clarity, s), 1)
     pc["saturation"] = round(_scale_val(sat, s), 1)
@@ -1377,6 +1608,8 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
         usm_rad = 1.0
     if used_mode == "portrait" and adj["portrait"].get("skin_softening", "off") != "off":
         usm_amt *= 0.35   # avoid softening skin then re-sharpening the texture
+    if info.clip_luma > 0.0 or lvl_hl_eff > 0.86:
+        usm_amt *= (0.50 + 0.50 * hl_guard)   # don't add micro-clip at the bright tail
     if flat_image:
         usm_amt = 0.0
 
@@ -1455,8 +1688,13 @@ def propose_edits(rgb: np.ndarray, mode: str = "auto", strength: float = DEFAULT
             changes.append(f"Auto-Deskew Card (H {kh:+.0f}, V {kv:+.0f})")
 
     if (not flat_image) and include_card_crop and info.card_rect_found and info.card_crop is not None and s >= 0.25 and adj["geometry"].get("crop") is None:
-        mapped = _map_card_crop_through_warp(rgb, info.card_crop, adj["geometry"],
-                                             card_quad=info.card_quad)
+        if geometry_applied:
+            # Baseline RGB already had the user's geometry (straighten/keystone)
+            # rendered, so the detected card ROI is already in output space.
+            mapped = info.card_crop
+        else:
+            mapped = _map_card_crop_through_warp(rgb, info.card_crop, adj["geometry"],
+                                                 card_quad=info.card_quad)
         cx, cy, cw, ch = mapped
         # Scale crop strength from full-frame [0,0,1,1] to the detected card ROI.
         cx = cx * s
